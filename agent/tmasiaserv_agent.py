@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""TMAsiaServ agent v5 (tmasiaserv-kit): connects a Trackmania 2020 Dedicated Server to TMAsia Server Controller.
+"""TMAsiaServ agent v5.1 (tmasiaserv-kit): connects a Trackmania 2020 Dedicated Server to TMAsia Server Controller.
 
     python tmasiaserv_agent.py agent.json            run (reconnects forever)
     python tmasiaserv_agent.py agent.json --check    connect to the game server, POST one status to the site, print the result
@@ -8,9 +8,9 @@ Everything tmasiaserv_listener.py does keeps working (local JSONL/CSV files, opt
 this file imports it and adds:
   - Live status, chat, and match/round event streaming to TMAsia Server Controller (`site: {url, key}`).
   - Standalone XML-RPC live controls (`"live_controls": true`): match controls, player actions, live presets,
-    and 1-click Race Control `startmatch` without needing another server controller.
+    1-click Race Control `startmatch`, and live `apply_mode` without needing another server controller.
   - Optional local-panel integration (`power: {panel_url (loopback), panel_token, server_id}`) for server
-    start/stop/restart and files-mode match setup.
+    start/stop/restart, files-mode match setup, and 1-shot file-merged `apply_mode`.
 
 Python 3.8+, standard library only. Passwords and keys are never printed or sent to the site.
 """
@@ -38,7 +38,7 @@ _LINK_CODE_RE = re.compile(r"\$[lLhHpP](?:\[[^\]]*\])?")
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 AGENT_VERSION = "1"            # protocol version header the site expects
-AGENT_ID = "tmasiaserv/5.0"
+AGENT_ID = "tmasiaserv/5.1"
 EVENTS_INTERVAL = 2.5            # chat / record batches (the site allows 30 events requests a minute)
 STATUS_HEARTBEAT = 60
 STATUS_SECONDS = 5
@@ -48,11 +48,13 @@ MAX_EVENTS_BYTES = 240 * 1024    # site limit is 256 KB; headroom for the envelo
 MAX_CHAT = 200
 MAX_RECORDS = 100
 SITE_RECORD_FILES = ("rounds.jsonl", "matches.jsonl", "duo.jsonl")
-CAPABILITIES = {"filesMode": False, "joinSettings": False, "live": False, "restart": False, "start": False,
-                "stop": False}
+CAPABILITIES = {"applyMode": False, "filesMode": False, "joinSettings": False, "live": False, "liveSetup": False,
+                "restart": False, "start": False, "stop": False}
 POWER_CMDS = ("start", "stop", "restart")
 POLL_DEFAULT_MS, POLL_MIN_MS, POLL_MAX_MS = 15000, 1000, 60000
-POLL_FLOOR = 1.6                 # seconds: the site allows 40 command polls a minute
+POLL_FLOOR = 1.0                 # seconds: matches site 1 s live pollHint (site allows 80 command polls a minute)
+PER_MATCH_CLEAR = frozenset(("S_RestorePoints", "S_RestoreLimit", "S_LobbyStartTime",
+                             "S_DuoStartTime", "S_SoloStartTime", "S_RoundName"))
 PANEL_TIMEOUT = 120
 RESULT_TRIES = 4
 RESULT_BACKOFF = 2.0
@@ -130,10 +132,11 @@ def power_ready(power):
 def capabilities(cfg):
     caps = dict(CAPABILITIES)
     if power_ready(cfg.get("power")):
-        caps.update(start=True, stop=True, restart=True, filesMode=bool(FILES["ok"]), live=bool(LIVE["ok"]),
-                    joinSettings=bool(FILES["ok"]))
+        caps.update(start=True, stop=True, restart=True, filesMode=bool(FILES["ok"]), applyMode=bool(FILES["ok"]),
+                    live=bool(LIVE["ok"]), joinSettings=bool(FILES["ok"]))
     elif cfg.get("live_controls"):
         caps["live"] = True
+        caps["liveSetup"] = True
     return caps
 
 
@@ -1060,6 +1063,272 @@ def run_live_command(cfg, cmd, args, age_ms):
     return run_xmlrpc_live_command(cfg, cmd, args)
 
 
+def _script_base(script):
+    return str(script or "").strip().replace("\\", "/").split("/")[-1].lower()
+
+
+def _txt_setting(v):
+    return ("1" if v else "0") if isinstance(v, bool) else "" if v is None else str(v)
+
+
+def _apply_mode_files(cfg, args):
+    """One-shot panel mode/preset apply: reads current server files locally over loopback, merges cleanly,
+    preserves untouched roster/maps/picks/match_key, clears per-match leftovers, and applies with fresh rev."""
+    if not power_ready(cfg.get("power")):
+        return False, "not supported by this agent"
+    pw = cfg["power"]
+    sid = urllib.parse.quote(pw["server_id"], safe="")
+    ok, d = panel_json(pw, "GET", "server/" + sid)
+    if not ok:
+        return False, d
+    ok, modes_resp = panel_json(pw, "GET", "modes")
+    if not ok:
+        return False, modes_resp
+
+    want_script = str(args.get("script") or "").strip()
+    want_low = want_script.lower()
+    want_base = _script_base(want_script)
+    panel_modes = [m for m in (modes_resp.get("modes") or []) if isinstance(m, dict)]
+    target_mode = next((m for m in panel_modes if str(m.get("script") or "").lower() == want_low), None)
+    if target_mode is None:
+        target_mode = next((m for m in panel_modes if _script_base(m.get("script")) == want_base), None)
+    if target_mode is None:
+        return False, short_msg("mode %s is not available in this server's panel" % want_script)
+
+    spec = {k: v for k, v in (modes_resp.get("settings") or {}).items() if isinstance(v, dict)}
+    cur_settings = {k: _txt_setting(v) for k, v in (d.get("settings") or {}).items()}
+    mode_overrides = {k: _txt_setting(v) for k, v in (target_mode.get("overrides") or {}).items()}
+    mode_names = [str(n) for n in (target_mode.get("names") or []) if n not in ("S_Roster", "S_MapPicks")]
+    same_mode = str(d.get("script") or "").lower() == str(target_mode.get("script") or "").lower()
+
+    merged_settings = {}
+    for n in mode_names:
+        default_val = mode_overrides.get(n, _txt_setting(spec.get(n, {}).get("default")))
+        if n in PER_MATCH_CLEAR:
+            merged_settings[n] = default_val
+        elif same_mode:
+            merged_settings[n] = cur_settings.get(n, default_val)
+        else:
+            merged_settings[n] = mode_overrides.get(n, cur_settings.get(n, _txt_setting(spec.get(n, {}).get("default"))))
+
+    raw_settings = args.get("settings") if isinstance(args.get("settings"), dict) else {}
+    for k, v in raw_settings.items():
+        if not isinstance(k, str) or k not in merged_settings or SECRET_KEY.search(k):
+            continue
+        merged_settings[k] = _txt_setting(v)
+    ev = _CTRL_RE.sub("", str(args.get("event") or "")).strip()[:80]
+    rd = _CTRL_RE.sub("", str(args.get("round") or "")).strip()[:80]
+    if ev and "S_EventName" in merged_settings:
+        merged_settings["S_EventName"] = ev
+    if rd and "S_RoundName" in merged_settings:
+        merged_settings["S_RoundName"] = rd
+
+    cur_maps = [m.get("file") for m in (d.get("maps") or []) if isinstance(m, dict) and m.get("file")]
+    picks = list(d.get("picks") or [])
+    maps_note = ""
+    wanted_maps = args.get("maps") if isinstance(args.get("maps"), list) else []
+    if wanted_maps:
+        pool = list(entries(d.get("maps"), ("file", "name")))
+        if d.get("folder"):
+            f_ok, fol = panel_json(pw, "GET", "folder/" + urllib.parse.quote(str(d["folder"]), safe=""))
+            if f_ok:
+                seen_files = {m["file"] for m in pool}
+                for item in entries(fol.get("maps"), ("file", "name")):
+                    if item.get("file") and item["file"] not in seen_files:
+                        pool.append(item)
+                        seen_files.add(item["file"])
+        by_file = {str(m["file"]).replace("\\", "/").lower(): m["file"] for m in pool if m.get("file")}
+        by_base = {}
+        for m in pool:
+            if m.get("file"):
+                b = str(m["file"]).replace("\\", "/").split("/")[-1].lower()
+                by_base.setdefault(b, m["file"])
+        matched = []
+        for req in wanted_maps:
+            norm = str(req).replace("\\", "/").lower()
+            hit = by_file.get(norm) or by_base.get(norm.split("/")[-1])
+            if hit and hit not in matched:
+                matched.append(hit)
+        if matched:
+            cur_maps = matched
+            picks = [""] * len(matched)
+        else:
+            maps_note = "; no preset maps matched (kept server maps)"
+    if not cur_maps:
+        return False, "server has no maps configured; pick maps in Match setup first"
+
+    roster = entries(d.get("roster"), ("login", "name"))
+    if isinstance(args.get("roster"), list):
+        clean_r = []
+        for entry in args["roster"][:128]:
+            if not isinstance(entry, dict):
+                continue
+            login = str(entry.get("login") or "").strip()
+            if not LOGIN_RE.fullmatch(login):
+                continue
+            nm = re.sub(r"[,:;<>&\"]", "", _CTRL_RE.sub("", str(entry.get("name") or login))).strip()[:32] or login
+            clean_r.append({"login": login, "name": nm})
+        roster = clean_r
+    whitelist = args["whitelist"] if isinstance(args.get("whitelist"), bool) else bool(d.get("whitelist"))
+    mk = str(args.get("matchKey") or "").strip() if "matchKey" in args else str(d.get("match_key") or "")
+    if mk and not L.MATCH_KEY_RE.fullmatch(mk):
+        return False, "invalid matchKey"
+
+    action = args.get("action")
+    action = "" if action in (None, "", "save") else str(action)
+    if action not in ("", "start", "restart"):
+        return False, "action must be save, start or restart"
+
+    plan = {
+        "script": target_mode["script"],
+        "settings": merged_settings,
+        "maps": cur_maps,
+        "picks": picks[:len(cur_maps)] + [""] * max(0, len(cur_maps) - len(picks)),
+        "roster": roster,
+        "whitelist": whitelist,
+        "match_key": mk,
+    }
+    ok, res = panel_json(pw, "POST", "apply/" + sid, {"plan": plan, "rev": d.get("rev"), "action": action})
+    if not ok:
+        return False, res
+    written = res.get("written")
+    written = ", ".join(str(w) for w in written) if isinstance(written, list) else str(written or "none")
+    label = str(args.get("name") or target_mode.get("label") or want_script).strip()[:40]
+    msg = "%s (%s): wrote %s; backup %s; state %s%s" % (
+        label, action or "save", written, res.get("backup") or "none", res.get("state") or "?", maps_note)
+    return True, short_msg(msg)
+
+
+def _apply_mode_live(cfg, args):
+    """One-shot standalone XML-RPC mode switch + settings apply (volatile until server restart)."""
+    if not cfg.get("live_controls") or power_ready(cfg.get("power")):
+        return False, "not supported by this agent"
+    want_script = str(args.get("script") or "").strip()
+    if not want_script:
+        return False, "mode script missing"
+    want_base = _script_base(want_script)
+    try:
+        cur_info = _rpc_call_batch(cfg, [("GetScriptName", ())])[0]
+        cur_script = (cur_info.get("CurrentValue") if isinstance(cur_info, dict) else str(cur_info or "")) or ""
+        switched = False
+        if _script_base(cur_script) != want_base:
+            candidates = [want_script]
+            if not want_script.lower().startswith("trackmania/"):
+                for cand in ("Modes/TrackMania/" + want_script.split("/")[-1], "Modes/" + want_script.split("/")[-1]):
+                    if cand not in candidates:
+                        candidates.append(cand)
+            set_ok = False
+            last_err = None
+            for cand in candidates:
+                try:
+                    _rpc_call_batch(cfg, [("SetScriptName", (cand,))])
+                    set_ok = True
+                    break
+                except xmlrpclib.Fault as e:
+                    last_err = e
+            if not set_ok:
+                return False, short_msg("could not set mode %s: %s" % (want_script, last_err.faultString if last_err else "failed"))
+            _rpc_call_batch(cfg, [("NextMap", ())])
+            deadline = time.monotonic() + 25.0
+            while time.monotonic() < deadline:
+                now_info = _rpc_call_batch(cfg, [("GetScriptName", ())])[0]
+                now_script = (now_info.get("CurrentValue") if isinstance(now_info, dict) else str(now_info or "")) or ""
+                if _script_base(now_script) == want_base:
+                    switched = True
+                    break
+                time.sleep(0.5)
+            if not switched:
+                return False, short_msg("timed out waiting for %s to load after NextMap" % want_script)
+
+        have = _rpc_call_batch(cfg, [("GetModeScriptSettings", ())])[0] or {}
+        if not isinstance(have, dict):
+            return False, "could not read running mode settings"
+        updates = {}
+        skipped = []
+        raw_settings = args.get("settings") if isinstance(args.get("settings"), dict) else {}
+        for k, v in raw_settings.items():
+            if not isinstance(k, str) or k in ("S_Roster", "S_MapPicks") or SECRET_KEY.search(k):
+                skipped.append(str(k))
+                continue
+            if k not in have:
+                skipped.append(k)
+                continue
+            try:
+                updates[k] = _coerce_setting_value(have[k], v)
+            except ValueError:
+                skipped.append(k)
+        ev = _CTRL_RE.sub("", str(args.get("event") or "")).strip()[:80]
+        rd = _CTRL_RE.sub("", str(args.get("round") or "")).strip()[:80]
+        if ev and "S_EventName" in have:
+            updates["S_EventName"] = ev
+        if rd and "S_RoundName" in have:
+            updates["S_RoundName"] = rd
+
+        clean_roster = []
+        if isinstance(args.get("roster"), list):
+            for entry in args["roster"][:128]:
+                if not isinstance(entry, dict):
+                    continue
+                login = str(entry.get("login") or "").strip()
+                if not LOGIN_RE.fullmatch(login):
+                    continue
+                nm = re.sub(r"[,:;<>&\"]", "", _CTRL_RE.sub("", str(entry.get("name") or login))).strip()[:32] or login
+                clean_roster.append((login, nm))
+            if clean_roster and "S_Roster" in have:
+                updates["S_Roster"] = ",".join("%s:%s" % (lg, nm) for lg, nm in clean_roster)
+
+        mk = str(args.get("matchKey") or "").strip()
+        before_mk = None
+        wrote_mk = False
+        if mk:
+            if not L.MATCH_KEY_RE.fullmatch(mk):
+                return False, "invalid matchKey"
+            before_mk = _write_match_key(cfg, mk)
+            wrote_mk = True
+
+        guest_calls = []
+        if args.get("whitelist") is True:
+            guest_calls = _guest_changes(cfg, have, clean_roster)
+        elif args.get("whitelist") is False:
+            guest_calls = _guest_changes(cfg, have, [])
+
+        try:
+            if updates:
+                _rpc_call_batch(cfg, [("SetModeScriptSettings", (updates,))])
+            if guest_calls:
+                _rpc_call_best_effort(cfg, guest_calls)
+        except Exception:
+            if wrote_mk:
+                _restore_match_key(cfg, before_mk)
+            raise
+
+        label = str(args.get("name") or want_script).strip()[:40]
+        parts = []
+        if switched:
+            parts.append("mode switched")
+        if updates:
+            parts.append("%d setting(s)" % len(updates))
+        if skipped:
+            parts.append("%d skipped" % len(skipped))
+        if wrote_mk:
+            parts.append("match %s" % mk)
+        return True, short_msg("applied %s live (%s)" % (label, ", ".join(parts) or "no changes"))
+    except xmlrpclib.Fault as e:
+        return False, short_msg("server said: %s" % e.faultString)
+    except (OSError, ConnectionError, RuntimeError, struct.error, xmlrpclib.Error, ExpatError) as e:
+        return False, short_msg("server not reachable (%s)" % type(e).__name__)
+
+
+def run_apply_mode(cfg, args):
+    args = args if isinstance(args, dict) else {}
+    target = args.get("target")
+    if target == "files":
+        return _apply_mode_files(cfg, args)
+    if target == "live":
+        return _apply_mode_live(cfg, args)
+    return False, "apply_mode requires target files or live"
+
+
 def run_command(cfg, cmd):
     if cmd in POWER_CMDS and power_ready(cfg.get("power")):
         return panel_power(cfg["power"], cmd)
@@ -1138,8 +1407,10 @@ def poll_once(cfg, store, last):
                 isinstance(raw_age, (int, float)) and not isinstance(raw_age, bool)
             ) else None
             ran_any = True
-            if cmd in ("start", "stop", "restart", "apply_setup") and age is not None and age > POWER_MAX_AGE_MS:
+            if cmd in ("start", "stop", "restart", "apply_setup", "apply_mode") and age is not None and age > POWER_MAX_AGE_MS:
                 ok, msg = False, "too old, not run"         # a stale start / stop / save must not fire
+            elif cmd == "apply_mode":
+                ok, msg = run_apply_mode(cfg, c.get("args"))
             elif cmd in FILES_CMDS:
                 ok, msg, result_data = run_files_command(cfg, cmd, c.get("args"))
             elif cmd in LIVE_CMDS:

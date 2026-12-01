@@ -123,7 +123,7 @@ KEY = "lvy_" + "a1b2c3d4" * 4
 STATUS_KEYS = {"online", "mode", "script", "map", "mapUid", "mapIndex", "players", "passwordSet", "locked",
                "specPasswordSet", "capabilities", "maps", "serverName", "matchKey", "agentVersion", "at"}
 PLAYER_KEYS = {"login", "name", "spectator", "points"}
-CAP_KEYS = {"filesMode", "live", "joinSettings", "restart", "start", "stop"}
+CAP_KEYS = {"applyMode", "filesMode", "live", "liveSetup", "joinSettings", "restart", "start", "stop"}
 CHAT_KEYS = {"at", "login", "name", "text", "kind"}
 ISO = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)$")
 site = {"statuses": [], "attempts": [], "stored": [], "chat": [], "errors": [], "n_events": 0, "mode": "normal",
@@ -382,8 +382,8 @@ PURL = "http://127.0.0.1:%d" % phttpd.server_address[1]
 
 # poll_wait clamps (real constants)
 check(A.poll_wait(None) == 15.0 and A.poll_wait("x") == 15.0, "pollHint missing -> 15 s")
-check(A.poll_wait(100) == 1.6 and A.poll_wait(2000) == 2.0 and A.poll_wait(999999) == 60.0,
-      "pollHint clamped 1000..60000 ms, never faster than 40 polls a minute")
+check(A.poll_wait(100) == 1.0 and A.poll_wait(2000) == 2.0 and A.poll_wait(999999) == 60.0,
+      "pollHint clamped 1000..60000 ms, never faster than 60 polls a minute")
 
 # config
 dead = socket.socket()
@@ -396,8 +396,8 @@ raw_p = dict(cfg_raw, out_dir=os.path.join(tmp, "pdata"), power=pw_ok,
 json.dump(raw_p, open(os.path.join(tmp, "p.json"), "w"))
 cfgP = A.load_agent_config(os.path.join(tmp, "p.json"))
 check(cfgP["power"] == {"panel_url": PURL, "panel_token": PTOKEN, "server_id": "comp1"}, "power block loaded")
-check(A.capabilities(cfgP) == {"filesMode": False, "live": False, "joinSettings": False, "restart": True,
-                               "start": True, "stop": True},
+check(A.capabilities(cfgP) == {"applyMode": False, "filesMode": False, "live": False, "liveSetup": False,
+                               "joinSettings": False, "restart": True, "start": True, "stop": True},
       "capabilities start / stop / restart true when power is configured")
 check(A.capabilities(cfg)["start"] is False and cfg["power"]["panel_url"] == "", "capabilities false without a power block")
 for bad_pw, why in ((dict(pw_ok, panel_token=""), "no token"), (dict(pw_ok, server_id=""), "no server_id"),
@@ -882,6 +882,25 @@ try:
 finally:
     httpd.RequestHandlerClass.do_GET = orig_do_get
 
+pstate["calls"].clear()
+res_am = run1(9100, "apply_mode", {
+    "target": "files",
+    "script": "Modes/TrackMania/CompBasic-CupF.Script.txt",
+    "name": "Quick CupF",
+    "settings": {"S_PointsLimit": "125"},
+    "action": "restart",
+})
+apply_am = [c for c in pstate["calls"] if c[0] == "POST" and c[1] == "/api/apply/comp1"]
+check(res_am["ok"] is True and len(apply_am) == 1
+      and apply_am[0][2]["rev"] == "rev-abc"
+      and apply_am[0][2]["action"] == "restart"
+      and apply_am[0][2]["plan"]["script"] == "Modes/CompBasic-CupF.Script.txt"
+      and apply_am[0][2]["plan"]["settings"]["S_PointsLimit"] == "125"
+      and apply_am[0][2]["plan"]["roster"] == DETAIL["roster"]
+      and apply_am[0][2]["plan"]["match_key"] == "MATCH-1"
+      and apply_am[0][2]["plan"]["maps"] == ["Visa/Map 1.Map.Gbx", "Visa/Map 2.Map.Gbx"],
+      "panel apply_mode resolves script basename, preserves untouched roster/maps/match_key, and applies with rev")
+
 p2httpd.shutdown()
 
 print("standalone XML-RPC live controls, startmatch, and apply_preset (no panel)")
@@ -909,14 +928,25 @@ def serve_rpc(c):
             size, handle = struct.unpack("<II", rd(8))
             params, method = xmlrpclib.loads(rd(size))
             rpc_log.append((method, params))
-            ans = rpc_settings if method == "GetModeScriptSettings" else \
-                rpc_guests if method == "GetGuestList" else True
+            if method == "SetScriptName" and params:
+                rpc_script["next"] = params[0]
+                ans = True
+            elif method == "NextMap":
+                if rpc_script.get("next"):
+                    rpc_script["cur"] = rpc_script["next"]
+                ans = True
+            elif method == "GetScriptName":
+                ans = {"CurrentValue": rpc_script["cur"], "NextValue": rpc_script.get("next") or rpc_script["cur"]}
+            else:
+                ans = rpc_settings if method == "GetModeScriptSettings" else \
+                    rpc_guests if method == "GetGuestList" else True
             resp = xmlrpclib.dumps((ans,), methodresponse=True).encode()
             c.sendall(struct.pack("<II", len(resp), handle) + resp)
     except (EOFError, OSError):
         pass
 
 
+rpc_script = {"cur": "Modes/CompBasic-CupF.Script.txt", "next": ""}
 rpc_guests = [{"Login": "STAFFstaffSTAFFstaff01"}, {"Login": "OLDplayerOLDplayer0001"}]
 
 
@@ -1037,6 +1067,24 @@ class _FakeGbx:
 
 st_cleared = A.site_status(_FakeGbx(), A.capabilities(cfgSolo), match_key=None)
 check("matchKey" in st_cleared and st_cleared["matchKey"] is None, "site_status sends matchKey: None to clear stale key")
+
+# Standalone apply_mode (target=live): switches script via SetScriptName + NextMap, applies coerced settings, sets matchKey.
+check(A.capabilities(cfgSolo)["liveSetup"] is True and A.capabilities(cfgSolo)["applyMode"] is False,
+      "standalone live_controls advertises liveSetup=True, applyMode=False")
+rpc_log.clear()
+ok_aml, msg_aml = A.run_apply_mode(cfgSolo, {
+    "target": "live",
+    "script": "Modes/CompBasic-Finalist.Script.txt",
+    "name": "Asia Cup Finalist",
+    "settings": {"S_PointsLimit": "60", "S_Lobby": "0", "S_NotInMode": "1"},
+    "matchKey": "ac26-live1",
+})
+check(ok_aml and "mode switched" in msg_aml and "1 skipped" in msg_aml
+      and ("SetScriptName", ("Modes/CompBasic-Finalist.Script.txt",)) in rpc_log
+      and ("NextMap", ()) in rpc_log
+      and ("SetModeScriptSettings", ({"S_PointsLimit": 60, "S_Lobby": False},)) in rpc_log
+      and solo_store.match_key() == "ac26-live1",
+      "standalone apply_mode switches mode script, coerces supported settings, and sets matchKey")
 
 xgsock.close()
 
