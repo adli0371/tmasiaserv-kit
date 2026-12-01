@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""TMAsiaServ agent v5 (tmasiaserv-kit): the listener, plus live status + chat + results to the site, start / stop / restart, match controls.
+"""TMAsiaServ agent v5 (tmasiaserv-kit): connects a Trackmania 2020 Dedicated Server to TMAsia Server Controller.
 
     python tmasiaserv_agent.py agent.json            run (reconnects forever)
     python tmasiaserv_agent.py agent.json --check    connect to the game server, POST one status to the site, print the result
 
-Everything tmasiaserv_listener.py does keeps working (local files, optional Race Control upload); this file imports it.
-Adds `site: {url, key}` to the config. Sends status, chat and result records.
-v2 also polls site commands (own thread, works while the game server is off) and runs ONLY start / stop / restart,
-through the local TMID panel (`power: {panel_url (loopback), panel_token, server_id}`).
-v3 adds read_setup / preview_setup / apply_setup (match setup) through the same panel block; `capabilities.filesMode`
-is true once a startup probe of the panel (server detail + modes) passed. Join passwords never leave the machine.
-v4 adds match controls (say, pause, resume, endround, restartmap, nextmap, lobbystart, setnext) through the panel's
-`POST live/<server_id>`; `capabilities.live` is true once a probe of `GET live/<server_id>` worked.
-Python 3.8+, standard library only. Passwords and the site key are never printed or sent.
+Everything tmasiaserv_listener.py does keeps working (local JSONL/CSV files, optional direct Race Control upload);
+this file imports it and adds:
+  - Live status, chat, and match/round event streaming to TMAsia Server Controller (`site: {url, key}`).
+  - Standalone XML-RPC live controls (`"live_controls": true`): match controls, player actions, live presets,
+    and 1-click Race Control `startmatch` without needing another server controller.
+  - Optional local-panel integration (`power: {panel_url (loopback), panel_token, server_id}`) for server
+    start/stop/restart and files-mode match setup.
+
+Python 3.8+, standard library only. Passwords and keys are never printed or sent to the site.
 """
 import json
 import math
@@ -85,7 +85,7 @@ def ms_iso():
 
 
 def strip(nick):
-    """Nickname without $-codes ($$ = a literal $), as lvyctl."""
+    """Nickname without Trackmania $-formatting codes ($$ = a literal $)."""
     nick = str(nick or "").replace("$$", "\0")
     nick = re.sub(r"\$([0-9a-fA-F]{1,3}|[lLhHpP](\[[^\]]*\])?|.)", "", nick)
     return nick.replace("\0", "$")
@@ -1206,7 +1206,7 @@ class ChatTap:
             if method == "ManiaPlanet.PlayerChat" and len(params) >= 3:
                 uid, login, text = params[0], params[1], str(params[2])
                 if uid == 0 or not login or not text.strip():
-                    return                                  # the server's own lines (lvyctl's too)
+                    return                                  # ignore the server's own system messages
                 if text.lstrip().startswith("/"):
                     return                                  # server commands can carry secrets: never sent
                 self.store.chat(login, self.name(login), text, "chat")

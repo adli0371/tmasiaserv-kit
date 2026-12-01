@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""TMAsiaServ listener: records the TMID.* callbacks of a Trackmania dedicated server running a LVY game mode.
+"""TMAsiaServ listener: records TMID.* / LVY.* / TMASIASERV.* mode callbacks from a Trackmania 2020 Dedicated Server.
 
     python tmasiaserv_listener.py config.json            run (reconnects forever)
     python tmasiaserv_listener.py config.json --check    connect, print server / mode / map, exit 0 or 1
 
 Python 3.8+, standard library only. Talks GBXRemote 2 (XML-RPC) to the server, normally on 127.0.0.1.
-Writes JSONL + CSV files into out_dir, optionally feeds Race Control in the recorder's format (see README.md).
+Writes JSONL + CSV files into out_dir, and optionally uploads rounds/status directly to Race Control.
 """
 import csv
 import datetime
