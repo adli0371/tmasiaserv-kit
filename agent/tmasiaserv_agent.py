@@ -1,0 +1,1348 @@
+#!/usr/bin/env python3
+"""TMAsiaServ agent v5 (tmasiaserv-kit): the listener, plus live status + chat + results to the site, start / stop / restart, match controls.
+
+    python tmasiaserv_agent.py agent.json            run (reconnects forever)
+    python tmasiaserv_agent.py agent.json --check    connect to the game server, POST one status to the site, print the result
+
+Everything tmasiaserv_listener.py does keeps working (local files, optional Race Control upload); this file imports it.
+Adds `site: {url, key}` to the config. Sends status, chat and result records.
+v2 also polls site commands (own thread, works while the game server is off) and runs ONLY start / stop / restart,
+through the local TMID panel (`power: {panel_url (loopback), panel_token, server_id}`).
+v3 adds read_setup / preview_setup / apply_setup (match setup) through the same panel block; `capabilities.filesMode`
+is true once a startup probe of the panel (server detail + modes) passed. Join passwords never leave the machine.
+v4 adds match controls (say, pause, resume, endround, restartmap, nextmap, lobbystart, setnext) through the panel's
+`POST live/<server_id>`; `capabilities.live` is true once a probe of `GET live/<server_id>` worked.
+Python 3.8+, standard library only. Passwords and the site key are never printed or sent.
+"""
+import json
+import math
+import os
+import re
+import struct
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import xmlrpc.client as xmlrpclib
+from xml.parsers.expat import ExpatError
+
+import tmasiaserv_listener as L
+
+_UNSET = object()
+_INT32_MIN, _INT32_MAX = -2147483648, 2147483647
+_TRUE_STRINGS = frozenset(("1", "true", "on", "yes"))
+_FALSE_STRINGS = frozenset(("0", "false", "off", "no"))
+_LINK_CODE_RE = re.compile(r"\$[lLhHpP](?:\[[^\]]*\])?")
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+AGENT_VERSION = "1"            # protocol version header the site expects
+AGENT_ID = "tmasiaserv/5.0"
+EVENTS_INTERVAL = 2.5            # chat / record batches (the site allows 30 events requests a minute)
+STATUS_HEARTBEAT = 60
+STATUS_SECONDS = 5
+PAUSE_401 = 300                  # key rejected: no site requests for this long
+MAX_STATUS_BYTES = 64 * 1024
+MAX_EVENTS_BYTES = 240 * 1024    # site limit is 256 KB; headroom for the envelope
+MAX_CHAT = 200
+MAX_RECORDS = 100
+SITE_RECORD_FILES = ("rounds.jsonl", "matches.jsonl", "duo.jsonl")
+CAPABILITIES = {"filesMode": False, "joinSettings": False, "live": False, "restart": False, "start": False,
+                "stop": False}
+POWER_CMDS = ("start", "stop", "restart")
+POLL_DEFAULT_MS, POLL_MIN_MS, POLL_MAX_MS = 15000, 1000, 60000
+POLL_FLOOR = 1.6                 # seconds: the site allows 40 command polls a minute
+PANEL_TIMEOUT = 120
+RESULT_TRIES = 4
+RESULT_BACKOFF = 2.0
+MAX_RESULT_BYTES = 256 * 1024     # site limit for a command result
+FILES_CMDS = ("read_setup", "preview_setup", "apply_setup")
+PANEL_LIVE_CMDS = ("say", "pause", "resume", "endround", "restartmap", "nextmap", "lobbystart", "setnext",
+                   "kick", "ban", "unban", "spec", "unspec", "guest", "points", "setting")
+XMLRPC_EXTRA_CMDS = ("startmatch", "apply_preset")
+LIVE_CMDS = PANEL_LIVE_CMDS + XMLRPC_EXTRA_CMDS
+LOGIN_RE = re.compile(r"^[A-Za-z0-9_-]{22}$")
+_RPC_LOCK = threading.Lock()
+LIVE_MAX_AGE_MS = 20000          # a live command that waited longer is not run (R3)
+POWER_MAX_AGE_MS = 55000         # start / stop / restart / save: matches site PICKUP_MS (60 s) without idle-poll false skips
+LIVE = {"ok": False, "next": 0.0}       # probe state of GET live/<id>
+FILES_REPROBE = 300              # seconds between probes while filesMode is false
+PROBE_TIMEOUT = 10
+SECRET_KEY = re.compile("password|secret|token", re.I)
+FILES = {"ok": False, "next": 0.0}      # startup probe state (module level: one panel per agent process)
+LOOPBACK = ("127.0.0.1", "localhost", "::1")
+
+
+def log(msg):
+    L.log(msg)
+
+
+def ms_iso():
+    """Chat / status timestamps: UTC with milliseconds, Z."""
+    import datetime
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def strip(nick):
+    """Nickname without $-codes ($$ = a literal $), as lvyctl."""
+    nick = str(nick or "").replace("$$", "\0")
+    nick = re.sub(r"\$([0-9a-fA-F]{1,3}|[lLhHpP](\[[^\]]*\])?|.)", "", nick)
+    return nick.replace("\0", "$")
+
+
+# ---------------------------------------------------------------- config
+
+def load_agent_config(path):
+    cfg = L.load_config(path)
+    with open(path, encoding="utf-8") as f:
+        raw = json.load(f)
+    site = dict({"url": "", "key": ""}, **(raw.get("site") or {}))
+    site["url"] = str(site["url"] or "").strip().rstrip("/")
+    site["key"] = str(site["key"] or "").strip()
+    cfg["site"] = site
+    pw = dict({"panel_url": "", "panel_token": "", "server_id": ""}, **(raw.get("power") or {}))
+    cfg["power"] = {k: str(pw[k] or "").strip() for k in ("panel_url", "panel_token", "server_id")}
+    cfg["power"]["panel_url"] = cfg["power"]["panel_url"].rstrip("/")
+    cfg["live_controls"] = bool(raw.get("live_controls", False))
+    return cfg
+
+
+def site_ready(site):
+    return site["url"].startswith(("http://", "https://")) and site["key"] and not site["key"].startswith("<")
+
+
+def panel_loopback(url):
+    try:
+        u = urllib.parse.urlparse(url)
+        return u.scheme in ("http", "https") and u.hostname in LOOPBACK
+    except ValueError:
+        return False
+
+
+def power_ready(power):
+    """Configured = all three set and the panel is on this machine."""
+    power = power or {}
+    return bool(power.get("panel_url") and power.get("panel_token") and power.get("server_id")
+                and panel_loopback(power["panel_url"]))
+
+
+def capabilities(cfg):
+    caps = dict(CAPABILITIES)
+    if power_ready(cfg.get("power")):
+        caps.update(start=True, stop=True, restart=True, filesMode=bool(FILES["ok"]), live=bool(LIVE["ok"]),
+                    joinSettings=bool(FILES["ok"]))
+    elif cfg.get("live_controls"):
+        caps["live"] = True
+    return caps
+
+
+# ---------------------------------------------------------------- site client
+
+class Site:
+    """One HTTP client for the site; shared 401 pause."""
+
+    def __init__(self, url, key):
+        self.url = url
+        self.key = key
+        self.paused_until = 0.0
+        self._pause_lock = threading.Lock()
+
+    def paused(self):
+        return time.time() < self.paused_until
+
+    def get(self, path):
+        """-> (status code, response text, Retry-After). Code 0 = network error."""
+        req = urllib.request.Request(self.url + path, method="GET", headers={
+            "X-TMAsiaServ-Agent-Key": self.key, "X-TMAsiaServ-Agent-Version": AGENT_VERSION, "User-Agent": AGENT_ID})
+        return self._send(req)
+
+    def post(self, path, body, limit):
+        """-> (status code, response text, Retry-After). Code 0 = network error; 413 here = too big, not sent."""
+        data = json.dumps(body).encode("utf-8")
+        if len(data) > limit:
+            return 413, "too large (%d bytes), not sent" % len(data), None
+        req = urllib.request.Request(self.url + path, data, method="POST", headers={
+            "Content-Type": "application/json", "X-TMAsiaServ-Agent-Key": self.key,
+            "X-TMAsiaServ-Agent-Version": AGENT_VERSION, "User-Agent": AGENT_ID})
+        return self._send(req)
+
+    def _send(self, req):
+        try:
+            with L._NO_REDIRECT_OPENER.open(req, timeout=20) as r:
+                return r.status, r.read().decode("utf-8", "replace"), None
+        except urllib.error.HTTPError as e:
+            try:
+                text = e.read().decode("utf-8", "replace")
+            except Exception:
+                text = ""
+            if e.code == 401:
+                with self._pause_lock:
+                    if not self.paused():
+                        log("SITE REJECTED THE KEY (401): the key was replaced or the server was deleted on the site. "
+                            "Site uploads paused, trying again every %d s." % PAUSE_401)
+                    self.paused_until = time.time() + PAUSE_401
+            return e.code, text, e.headers.get("Retry-After")
+        except Exception as e:
+            return 0, type(e).__name__, None
+
+
+def retry_after(value, default=30.0):
+    try:
+        return min(max(float(value), 1.0), 300.0)
+    except (TypeError, ValueError):
+        return default
+
+
+def short(text):
+    return re.sub(r"\s+", " ", text or "")[:200]
+
+
+# ---------------------------------------------------------------- store: listener's Store + the site queue
+
+class AgentStore(L.Store):
+    def __init__(self, cfg):
+        super().__init__(cfg)
+        self.site = Site(cfg["site"]["url"], cfg["site"]["key"])
+        self.site_path = self.path("site-pending.jsonl")
+        self.site_drain_lock = threading.Lock()
+        self.site_stop = threading.Event()
+        self.cap = MAX_CHAT + MAX_RECORDS
+        self.fails = 0
+        self.last_fail = None
+
+    # records: every record the listener files locally is also queued for the site (same dict, same receivedAt)
+    def append_json(self, name, obj):
+        super().append_json(name, obj)
+        if name in SITE_RECORD_FILES and isinstance(obj, dict) and obj.get("kind"):
+            self.site_enqueue("rec", obj)
+
+    def site_enqueue(self, t, v):
+        if not site_ready(self.cfg["site"]):
+            return
+        with self.lock, open(self.site_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"t": t, "v": v}, ensure_ascii=False) + "\n")
+
+    def chat(self, login, name, text, kind):
+        self.site_enqueue("chat", {"login": login, "name": name, "text": text, "kind": kind, "at": ms_iso()})
+
+    def _read_pending(self):
+        with self.lock:
+            if not os.path.exists(self.site_path):
+                return []
+            with open(self.site_path, encoding="utf-8") as f:
+                return [ln for ln in f.read().splitlines() if ln.strip()]
+
+    def _drop_first(self, k):
+        """Remove the first k lines; lines appended meanwhile stay. Atomic rewrite."""
+        with self.lock:
+            with open(self.site_path, encoding="utf-8") as f:
+                now = [ln for ln in f.read().splitlines() if ln.strip()]
+            tmp = self.site_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write("".join(x + "\n" for x in now[k:]))
+                f.flush()
+                os.fsync(f.fileno())
+            L._replace_atomic(tmp, self.site_path)
+
+    def _make_batch(self, lines):
+        """-> (body or None, lines consumed, items in body)."""
+        chat, recs, used = [], [], 0
+        for ln in lines:
+            if len(chat) + len(recs) >= self.cap:
+                break
+            try:
+                item = json.loads(ln)
+                t, v = item["t"], item["v"]
+            except (ValueError, KeyError, TypeError):
+                used += 1                                  # unreadable line: dropped
+                continue
+            if t == "chat":
+                if len(chat) >= MAX_CHAT:
+                    break
+                chat.append(v)
+            else:
+                if len(recs) >= MAX_RECORDS:
+                    break
+                recs.append(v)
+            used += 1
+        body = {}
+        if recs:
+            body["records"] = recs
+        if chat:
+            body["chat"] = chat
+        return (body or None), used, len(chat) + len(recs)
+
+    def drain_site(self):
+        """Send the queue in order, one drain at a time. Returns seconds to wait before the next try."""
+        with self.site_drain_lock:
+            while not self.stop:
+                if self.site.paused():
+                    return 0
+                lines = self._read_pending()
+                if not lines:
+                    return 0
+                body, used, n = self._make_batch(lines)
+                if body is None:
+                    self._drop_first(used)
+                    continue
+                code, text, retry = self.site.post("/api/agent/events", body, MAX_EVENTS_BYTES)
+                if 200 <= code < 300 or code == 409:      # 409: the site already has it
+                    self._drop_first(used)
+                    self.cap, self.fails, self.last_fail = MAX_CHAT + MAX_RECORDS, 0, None
+                    continue
+                if code == 429:
+                    return retry_after(retry)
+                if code == 401:
+                    return 0
+                if code in (400, 413):
+                    if n > 1:                              # one bad item must not cost the others: halve and retry
+                        self.cap = max(1, n // 2)
+                        log("site refused a batch of %d (%d: %s); splitting" % (n, code, short(text)))
+                        continue
+                    log("site refused one item (%d: %s); dropped" % (code, short(text)))
+                    self._drop_first(used)
+                    continue
+                self.fails += 1                           # network, 5xx, anything else: keep and back off
+                problem = "%s %s" % (code, short(text))
+                if problem != self.last_fail:
+                    log("site upload failed (%s); %d item(s) kept for retry" % (problem, len(lines)))
+                self.last_fail = problem
+                return min(2 ** self.fails, 60)
+            return 0
+
+    def site_uploader(self):
+        """Background thread; never touches an XML-RPC socket."""
+        wait = 0
+        while not self.stop:
+            self.site_stop.wait(max(EVENTS_INTERVAL, wait))
+            if self.stop:
+                break
+            try:
+                wait = self.drain_site()
+            except Exception as e:
+                log("site uploader error: %r" % e)
+                wait = 5
+
+
+# ---------------------------------------------------------------- status
+
+def site_status(gbx, caps=None, match_key=_UNSET):
+    """Status in the site's shape. Only field names the site allows; passwords only as set / not set."""
+    players = []
+    for p in gbx.call("GetPlayerList", 200, 0, 1) or []:
+        if p.get("Login") and p.get("PlayerId", 1) != 0:
+            players.append({"login": p["Login"], "name": strip(p.get("NickName") or p["Login"]),
+                            "spectator": int(p.get("SpectatorStatus", 0) or 0) % 10 != 0})
+    st = {"online": True, "players": players, "capabilities": dict(caps or CAPABILITIES), "agentVersion": AGENT_ID}
+    if match_key is not _UNSET:
+        st["matchKey"] = match_key
+
+    def ask(key, fn):
+        try:
+            v = fn()
+            if v is not None:
+                st[key] = v
+        except (xmlrpclib.Fault, TypeError, AttributeError, KeyError):
+            pass
+    cur = {}
+    try:
+        cur = gbx.call("GetCurrentMapInfo") or {}
+    except xmlrpclib.Fault:
+        pass
+    if cur.get("Name"):
+        st["map"] = cur["Name"]
+    if cur.get("UId"):
+        st["mapUid"] = cur["UId"]
+    ask("script", lambda: (gbx.call("GetScriptName") or {}).get("CurrentValue"))
+    ask("passwordSet", lambda: bool(gbx.call("GetServerPassword")))
+    ask("specPasswordSet", lambda: bool(gbx.call("GetServerPasswordForSpectator")))
+    ask("serverName", lambda: strip(gbx.call("GetServerName")) or None)
+    ask("mapIndex", lambda: int(gbx.call("GetCurrentMapIndex")))
+    # Preserve playlist index alignment with SetNextMapIndex (never skip unnamed entries).
+    ask("maps", lambda: [m.get("Name") or m.get("FileName") or "?" for m in (gbx.call("GetMapList", 500, 0) or []) if isinstance(m, dict)])
+    return st
+
+
+def fit_status(payload):
+    """If status exceeds 64 KB (e.g. 500 long map names), drop maps first so heartbeats never stall."""
+    if len(json.dumps(payload).encode("utf-8")) > MAX_STATUS_BYTES and "maps" in payload:
+        trimmed = dict(payload)
+        trimmed.pop("maps", None)
+        return trimmed
+    return payload
+
+
+def status_loop(cfg, store):
+    """Own XML-RPC connection (never the callback socket). Posts on change, at least every heartbeat."""
+    s = cfg["server"]
+    gbx = None
+    last_sent, last_at, last_problem = None, 0.0, None
+    while not store.stop:
+        try:
+            if gbx is None:
+                gbx = L.GbxRemote(s["host"], s["port"])
+                if not gbx.call("Authenticate", s["login"], s["password"]):
+                    raise RuntimeError("Authenticate refused")
+                gbx.call("SetApiVersion", L.API_VERSION)
+            gbx.pending.clear()                            # no callbacks wanted on this connection
+            files_probe_due(cfg)
+            live_probe_due(cfg)
+            st = site_status(gbx, capabilities(cfg), match_key=store.match_key() or None)
+        except Exception:
+            if gbx is not None:
+                try:
+                    gbx.sock.close()
+                except OSError:
+                    pass
+            gbx = None
+            files_probe_due(cfg)
+            live_probe_due(cfg)
+            st = {"online": False, "players": [], "capabilities": capabilities(cfg), "agentVersion": AGENT_ID,
+                  "matchKey": store.match_key() or None}
+        if not store.site.paused() and (st != last_sent or time.time() - last_at >= STATUS_HEARTBEAT):
+            body = fit_status({**st, "at": ms_iso()})
+            code, text, retry = store.site.post("/api/agent/status", body, MAX_STATUS_BYTES)
+            if 200 <= code < 300:
+                last_sent, last_at = st, time.time()
+                if last_problem:
+                    log("status upload works again")
+                last_problem = None
+            elif code == 429:
+                store.site_stop.wait(retry_after(retry))
+            elif code != 401:
+                problem = "%s %s" % (code, short(text))
+                if problem != last_problem:
+                    log("status upload failed (%s); trying again" % problem)
+                last_problem = problem
+        store.site_stop.wait(STATUS_SECONDS)
+
+
+# ---------------------------------------------------------------- commands (start / stop / restart via the panel)
+
+def state_path(cfg):
+    return os.path.join(cfg["out_dir"], "agent-state.json")
+
+
+def load_state(cfg):
+    try:
+        with open(state_path(cfg), encoding="utf-8") as f:
+            d = json.load(f)
+        if not isinstance(d, dict):
+            return {"lastCommandId": 0, "serverId": ""}
+        return {"lastCommandId": max(0, int(d.get("lastCommandId", 0))), "serverId": str(d.get("serverId") or "")}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {"lastCommandId": 0, "serverId": ""}
+
+
+def load_last_id(cfg):
+    return load_state(cfg)["lastCommandId"]
+
+
+def save_last_id(cfg, cid, server_id=None):
+    os.makedirs(cfg["out_dir"], exist_ok=True)
+    body = {"lastCommandId": cid}
+    if server_id:
+        body["serverId"] = server_id
+    else:
+        existing_sid = load_state(cfg).get("serverId")
+        if existing_sid:
+            body["serverId"] = existing_sid
+    tmp = state_path(cfg) + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(body, f)
+        f.flush()
+        os.fsync(f.fileno())
+    L._replace_atomic(tmp, state_path(cfg))
+
+
+def short_msg(text):
+    return re.sub(r"\s+", " ", str(text or "")).strip()[:300]
+
+
+def panel_power(power, action):
+    """POST to the local panel -> (ok, message). The token is only ever in the header."""
+    url = "%s/api/power/%s" % (power["panel_url"], urllib.parse.quote(power["server_id"], safe=""))
+    req = urllib.request.Request(url, json.dumps({"action": action}).encode("utf-8"), method="POST", headers={
+        "Content-Type": "application/json", "X-Panel-Token": power["panel_token"], "User-Agent": AGENT_ID})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))      # loopback: never via a proxy
+    try:
+        with opener.open(req, timeout=PANEL_TIMEOUT) as r:
+            r.read()
+        return True, "%s sent" % action
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            FILES.update(ok=False, next=0.0)
+            LIVE.update(ok=False, next=0.0)
+        if e.code >= 500:
+            return False, "panel error (HTTP %d)" % e.code
+        try:
+            text = e.read().decode("utf-8", "replace")
+            try:
+                text = json.loads(text).get("error") or text
+            except (ValueError, AttributeError):
+                pass
+        except Exception:
+            text = ""
+        return False, short_msg(text) or "panel answered HTTP %d" % e.code
+    except Exception as e:
+        FILES.update(ok=False, next=0.0)
+        LIVE.update(ok=False, next=0.0)
+        return False, "panel unreachable (%s)" % type(e).__name__
+
+
+def panel_json(power, method, path, body=None, timeout=PANEL_TIMEOUT):
+    """Panel API call -> (True, parsed JSON) or (False, message <= 300 chars). Token only in the header."""
+    url = "%s/api/%s" % (power["panel_url"], path)
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    headers = {"X-Panel-Token": power["panel_token"], "User-Agent": AGENT_ID}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data, method=method, headers=headers)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=timeout) as r:
+            raw = r.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            FILES.update(ok=False, next=0.0)
+            LIVE.update(ok=False, next=0.0)
+        if e.code >= 500:
+            return False, "panel error (HTTP %d)" % e.code
+        try:
+            text = e.read().decode("utf-8", "replace")
+            try:
+                text = json.loads(text).get("error") or text
+            except (ValueError, AttributeError):
+                pass
+        except Exception:
+            text = ""
+        return False, short_msg(text) or "panel answered HTTP %d" % e.code
+    except Exception as e:
+        FILES.update(ok=False, next=0.0)
+        LIVE.update(ok=False, next=0.0)
+        return False, "panel unreachable (%s)" % type(e).__name__
+    try:
+        out = json.loads(raw)
+    except ValueError:
+        return False, "panel answered something that is not JSON"
+    if not isinstance(out, dict):
+        return False, "panel answered an unexpected shape"
+    return True, out
+
+
+def scrub(obj):
+    """Copy without any dict key that looks like a password / secret / token (any depth)."""
+    if isinstance(obj, dict):
+        return {k: scrub(v) for k, v in obj.items() if not SECRET_KEY.search(str(k))}
+    if isinstance(obj, list):
+        return [scrub(v) for v in obj]
+    return obj
+
+
+def files_probe(cfg):
+    """True when the panel answers GET server/<id> and GET modes."""
+    pw = cfg["power"]
+    sid = urllib.parse.quote(pw["server_id"], safe="")
+    for path in ("server/" + sid, "modes"):
+        if not panel_json(pw, "GET", path, timeout=PROBE_TIMEOUT)[0]:
+            return False
+    return True
+
+
+def files_probe_due(cfg):
+    """Probe at startup and every FILES_REPROBE seconds so stopped panels / rotated tokens update."""
+    if not power_ready(cfg.get("power")) or time.time() < FILES["next"]:
+        return
+    prev = FILES["ok"]
+    ok = files_probe(cfg)
+    FILES["ok"] = ok
+    FILES["next"] = time.time() + FILES_REPROBE
+    if ok != prev or not ok:
+        log("setup commands (filesMode): %s" % ("available" if ok else
+                                                 "off, the panel probe failed; trying again in %d s" % FILES_REPROBE))
+
+
+def live_probe(cfg):
+    """True when the panel answers GET live/<id>. A server that is off still answers (state != active): OK."""
+    pw = cfg["power"]
+    return bool(panel_json(pw, "GET", "live/" + urllib.parse.quote(pw["server_id"], safe=""), timeout=PROBE_TIMEOUT)[0])
+
+
+def live_probe_due(cfg):
+    """Probe at startup and every FILES_REPROBE seconds so stopped panels / rotated tokens update."""
+    if not power_ready(cfg.get("power")) or time.time() < LIVE["next"]:
+        return
+    prev = LIVE["ok"]
+    ok = live_probe(cfg)
+    LIVE["ok"] = ok
+    LIVE["next"] = time.time() + FILES_REPROBE
+    if ok != prev or not ok:
+        log("match controls (live): %s" % ("available" if ok else
+                                           "off, the panel probe failed; trying again in %d s" % FILES_REPROBE))
+
+
+def entries(items, keys):
+    return [{k: i.get(k) for k in keys} for i in (items or []) if isinstance(i, dict)]
+
+
+def finish_data(message, data):
+    """Scrub secrets, refuse a result over the site's limit (never sent partially)."""
+    data = scrub(data)
+    size = len(json.dumps({"ok": True, "message": "x" * 300, "data": data}))
+    if size > MAX_RESULT_BYTES:
+        return False, "result too large", None
+    return True, message, data
+
+
+def join_passwords_ok(change):
+    """The two join passwords only, by the panel's rule. "" removes one. Never log the values."""
+    return (isinstance(change, dict) and bool(change) and set(change) <= {"password", "password_spectator"}
+            and all(isinstance(v, str) and len(v) <= 40 and not any(ord(c) < 33 or c in "<>&\"'" for c in v)
+                    for v in change.values()))
+
+
+def run_files_command(cfg, cmd, args):
+    """read_setup / preview_setup / apply_setup -> (ok, message, data or None)."""
+    if cmd not in FILES_CMDS or not power_ready(cfg.get("power")):
+        return False, "not supported by this agent", None
+    pw = cfg["power"]
+    sid = urllib.parse.quote(pw["server_id"], safe="")
+    args = args if isinstance(args, dict) else {}
+    if cmd == "read_setup":
+        ok, d = panel_json(pw, "GET", "server/" + sid)
+        if not ok:
+            return False, d, None
+        ok, modes = panel_json(pw, "GET", "modes")
+        if not ok:
+            return False, modes, None
+        available = []
+        if d.get("folder"):
+            ok, fol = panel_json(pw, "GET", "folder/" + urllib.parse.quote(str(d["folder"]), safe=""))
+            if ok:
+                available = entries(fol.get("maps"), ("file", "name"))
+            elif "no map folder" not in str(fol).lower():
+                return False, fol, None
+        def txt(v):             # the site reads every setting value as text (panel: booleans "1" / "0")
+            return ("1" if v else "0") if isinstance(v, bool) else "" if v is None else str(v)
+        mode_list = [dict(m, overrides={k: txt(v) for k, v in (m.get("overrides") or {}).items()})
+                     for m in (modes.get("modes") or []) if isinstance(m, dict)]
+        spec = {n: dict(x, default=txt(x.get("default")), help=str(x.get("help") or ""), type=str(x.get("type") or ""))
+                for n, x in (modes.get("settings") or {}).items() if isinstance(x, dict)}
+        data = {"setup": {"rev": d.get("rev"), "script": d.get("script"),
+                          "settings": {k: txt(v) for k, v in (d.get("settings") or {}).items()},
+                          "maps": entries(d.get("maps"), ("file", "name")), "picks": d.get("picks") or [],
+                          "roster": entries(d.get("roster"), ("login", "name")), "whitelist": d.get("whitelist"),
+                          "match_key": d.get("match_key")},
+                "modes": mode_list, "settings": spec, "available": available}
+        return finish_data("setup read", data)
+    plan = args.get("plan")
+    if not isinstance(plan, dict):
+        return False, "plan missing", None
+    if "cfg" in plan:
+        return False, "plan must not contain cfg", None
+    if "remember" in plan:
+        return False, "plan must not contain remember", None
+    if cmd == "preview_setup":
+        ok, d = panel_json(pw, "POST", "preview/" + sid, {"plan": plan})
+        if not ok:
+            return False, d, None
+        return finish_data("preview ready", {"rev": d.get("rev"), "warnings": d.get("warnings") or [],
+                                             "diffs": d.get("diffs") or {}})
+    action = args.get("action")
+    action = "" if action in (None, "", "save") else action
+    if action not in ("", "start", "restart"):
+        return False, "action must be save, start or restart", None
+    passwords = args.get("passwords")
+    if passwords is not None:          # only at apply time: a preview never carries them
+        if not join_passwords_ok(passwords):
+            return False, "invalid join password change", None
+        plan = dict(plan, cfg=dict(passwords))
+    ok, d = panel_json(pw, "POST", "apply/" + sid, {"plan": plan, "rev": args.get("rev"), "action": action})
+    if not ok:
+        return False, d, None
+    written = d.get("written")
+    written = ", ".join(str(w) for w in written) if isinstance(written, list) else str(written or "none")
+    warns = d.get("warnings") or []
+    msg = "%s: wrote %s; backup %s; state %s" % (action or "save", written, d.get("backup") or "none", d.get("state") or "?")
+    if passwords is not None:
+        msg += "; join passwords updated"
+    if warns:
+        msg += "; %d warning(s): %s" % (len(warns), "; ".join(str(w) for w in warns))
+    return True, short_msg(msg), None
+
+
+def _rpc_call_batch(cfg, calls, timeout=30.0):
+    """Runs one or more XML-RPC calls on a short-lived dedicated SuperAdmin connection (never the callback socket)."""
+    s = cfg["server"]
+    deadline = time.monotonic() + timeout
+    with _RPC_LOCK:
+        gbx = L.GbxRemote(s["host"], s["port"])
+        try:
+            gbx.sock.settimeout(max(1.0, deadline - time.monotonic()))
+            if not gbx.call("Authenticate", s["login"], s["password"]):
+                raise RuntimeError("Authenticate refused")
+            gbx.sock.settimeout(max(1.0, deadline - time.monotonic()))
+            gbx.call("SetApiVersion", L.API_VERSION)
+            out = []
+            for method, params in calls:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("XML-RPC batch timed out")
+                gbx.sock.settimeout(remaining)
+                out.append(gbx.call(method, *params))
+            return out
+        finally:
+            try:
+                gbx.sock.close()
+            except OSError:
+                pass
+
+
+def _rpc_call_best_effort(cfg, calls, timeout=30.0):
+    """Runs per-item XML-RPC calls (e.g. AddGuest/RemoveGuest), ignoring individual xmlrpclib.Fault replies."""
+    if not calls:
+        return
+    s = cfg["server"]
+    deadline = time.monotonic() + timeout
+    with _RPC_LOCK:
+        gbx = L.GbxRemote(s["host"], s["port"])
+        try:
+            gbx.sock.settimeout(max(1.0, deadline - time.monotonic()))
+            if not gbx.call("Authenticate", s["login"], s["password"]):
+                raise RuntimeError("Authenticate refused")
+            gbx.sock.settimeout(max(1.0, deadline - time.monotonic()))
+            gbx.call("SetApiVersion", L.API_VERSION)
+            for method, params in calls:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("XML-RPC batch timed out")
+                gbx.sock.settimeout(remaining)
+                try:
+                    gbx.call(method, *params)
+                except xmlrpclib.Fault:
+                    pass
+        finally:
+            try:
+                gbx.sock.close()
+            except OSError:
+                pass
+
+
+def _coerce_setting_value(cur, raw):
+    if isinstance(cur, bool):
+        if isinstance(raw, bool):
+            return raw
+        if raw is None:
+            raise ValueError("expected true/false")
+        low = str(raw).strip().lower()
+        if low in _TRUE_STRINGS:
+            return True
+        if low in _FALSE_STRINGS:
+            return False
+        raise ValueError("expected true/false")
+    if isinstance(cur, int):
+        if isinstance(raw, bool):
+            raise ValueError("expected integer")
+        n = int(str(raw).strip())
+        if not (_INT32_MIN <= n <= _INT32_MAX):
+            raise ValueError("integer out of 32-bit range")
+        return n
+    if isinstance(cur, float):
+        if isinstance(raw, bool):
+            raise ValueError("expected number")
+        f = float(str(raw).strip())
+        if not math.isfinite(f):
+            raise ValueError("must be finite")
+        return f
+    if raw is None:
+        raise ValueError("expected text")
+    val = str(raw)
+    if _CTRL_RE.search(val):
+        raise ValueError("no control characters")
+    return val
+
+
+def _strip_link_codes(text):
+    """Strip ManiaLink $l/$h/$p codes (with optional [url] target) while preserving literal $$."""
+    safe = str(text or "").replace("$$", "\0")
+    safe = _LINK_CODE_RE.sub("", safe)
+    return safe.replace("\0", "$$")
+
+
+def _match_key_path(cfg):
+    up = cfg.get("upload") or {}
+    return up.get("match_key_file") or os.path.join(cfg["out_dir"], "match_key.txt")
+
+
+def _write_atomic(path, text):
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    L._replace_atomic(tmp, path)
+
+
+def _write_match_key(cfg, match_key):
+    """Atomically writes match_key to the configured match_key_file (or <out_dir>/match_key.txt).
+    Returns what was there before (None = no file), for _restore_match_key."""
+    path = _match_key_path(cfg)
+    try:
+        with open(path, encoding="utf-8") as f:
+            before = f.read()
+    except FileNotFoundError:
+        before = None
+    _write_atomic(path, match_key + "\n")
+    return before
+
+
+def _restore_match_key(cfg, before):
+    try:
+        if before is None:
+            os.remove(_match_key_path(cfg))
+        else:
+            _write_atomic(_match_key_path(cfg), before)
+    except OSError as e:
+        log("could not put the old match ID back (%s)" % type(e).__name__)
+
+
+def _panel_match_key_problem(cfg, match_key):
+    """With a panel, an ID only counts if the panel reads it from the file just written. "" = it does."""
+    pw = cfg["power"]
+    ok, d = panel_json(pw, "GET", "server/" + urllib.parse.quote(pw["server_id"], safe=""))
+    if not ok:
+        return short_msg("match ID not changed: could not check it with the panel (%s)" % d)
+    if d.get("match_key") != match_key:
+        return ("match ID not changed: the panel reads another file. Set upload.match_key_file in the agent's "
+                "config to this server's panel match_key.txt")
+    return ""
+
+
+def _guest_changes(cfg, have, roster):
+    """The guest list changes for a new match: last match's players out, this match's in. Anyone else on the
+    list (staff, in-game admins) stays."""
+    listed = _rpc_call_batch(cfg, [("GetGuestList", (1000, 0))])[0]
+    guests = {str(g.get("Login")) for g in (listed if isinstance(listed, list) else []) if isinstance(g, dict)}
+    wanted = list(dict.fromkeys(login for login, _ in roster))
+    previous = [part.partition(":")[0].strip() for part in str(have.get("S_Roster") or "").split(",")]
+    out = [("RemoveGuest", (lg,)) for lg in dict.fromkeys(previous) if lg in guests and lg not in wanted]
+    return out + [("AddGuest", (lg,)) for lg in wanted if lg not in guests]
+
+
+def run_xmlrpc_live_command(cfg, cmd, args):
+    """Executes live controls, startmatch, or apply_preset directly over SuperAdmin XML-RPC (no local panel required)."""
+    args = args if isinstance(args, dict) else {}
+    try:
+        if cmd == "say":
+            text = _strip_link_codes(" ".join(str(args.get("text") or "").split()))[:200].strip()
+            if not text:
+                return False, "message missing"
+            _rpc_call_batch(cfg, [("ChatSendServerMessage", ("$<$f90ADMIN:$> " + text,))])
+            return True, short_msg("said: " + text)
+        if cmd == "pause":
+            _rpc_call_batch(cfg, [("TriggerModeScriptEventArray", ("Maniaplanet.Pause.SetActive", ["true"]))])
+            return True, "pause"
+        if cmd == "resume":
+            _rpc_call_batch(cfg, [("TriggerModeScriptEventArray", ("Maniaplanet.Pause.SetActive", ["false"]))])
+            return True, "resume"
+        if cmd == "endround":
+            _rpc_call_batch(cfg, [("TriggerModeScriptEventArray", ("Trackmania.ForceEndRound", []))])
+            return True, "end round"
+        if cmd == "lobbystart":
+            _rpc_call_batch(cfg, [("TriggerModeScriptEventArray", ("TMID.Lobby.Start", []))])
+            return True, "lobby start"
+        if cmd == "nextmap":
+            _rpc_call_batch(cfg, [("NextMap", ())])
+            return True, "next map"
+        if cmd == "restartmap":
+            _rpc_call_batch(cfg, [("RestartMap", ())])
+            return True, "restart map"
+        if cmd == "setnext":
+            idx = args.get("index")
+            if isinstance(idx, bool) or not isinstance(idx, int) or not 0 <= idx <= 999:
+                return False, "map index missing"
+            _rpc_call_batch(cfg, [("SetNextMapIndex", (idx,))])
+            return True, "next map = #%d" % (idx + 1)
+        if cmd in ("kick", "ban", "unban", "spec", "unspec", "guest", "points"):
+            login = str(args.get("login") or "").strip()
+            if not LOGIN_RE.fullmatch(login):
+                return False, "invalid player login"
+            reason = str(args.get("text") or "")[:100]
+            if cmd == "kick":
+                _rpc_call_batch(cfg, [("Kick", (login, reason))])
+                return True, "kicked %s" % login
+            if cmd == "ban":
+                _rpc_call_batch(cfg, [("Ban", (login, reason))])
+                return True, "banned %s (until restart)" % login
+            if cmd == "unban":
+                _rpc_call_batch(cfg, [("UnBan", (login,))])
+                return True, "unbanned %s" % login
+            if cmd == "spec":
+                _rpc_call_batch(cfg, [("ForceSpectator", (login, 1))])
+                return True, "moved %s to spectator" % login
+            if cmd == "unspec":
+                _rpc_call_batch(cfg, [("ForceSpectator", (login, 2)), ("ForceSpectator", (login, 0))])
+                return True, "let %s play" % login
+            if cmd == "guest":
+                _rpc_call_batch(cfg, [("AddGuest", (login,))])
+                return True, "added %s to guest list" % login
+            pts = args.get("points")
+            if isinstance(pts, bool) or not isinstance(pts, int) or not -9999 <= pts <= 9999:
+                return False, "invalid points value"
+            _rpc_call_batch(cfg, [("TriggerModeScriptEventArray", ("TMID.Points.Set", [login, str(pts)]))])
+            return True, "set %s to %d" % (login, pts)
+        if cmd == "setting":
+            name = str(args.get("name") or "").strip()
+            if not name or SECRET_KEY.search(name):
+                return False, "setting not allowed"
+            have = _rpc_call_batch(cfg, [("GetModeScriptSettings", ())])[0] or {}
+            if not isinstance(have, dict) or name not in have:
+                return False, "running mode has no %s" % (name or "such setting")
+            try:
+                val = _coerce_setting_value(have[name], args.get("value", ""))
+            except ValueError as e:
+                return False, "%s: %s" % (name, e)
+            _rpc_call_batch(cfg, [("SetModeScriptSettings", ({name: val},))])
+            return True, short_msg("live setting %s = %r (until restart)" % (name, val))
+        if cmd == "apply_preset":
+            raw_settings = args.get("settings")
+            if not isinstance(raw_settings, dict) or not raw_settings:
+                return False, "preset settings missing"
+            have = _rpc_call_batch(cfg, [("GetModeScriptSettings", ())])[0] or {}
+            if not isinstance(have, dict):
+                return False, "could not read running mode settings"
+            updates = {}
+            skipped = []
+            for k, v in raw_settings.items():
+                if not isinstance(k, str) or k in ("S_Roster", "S_MapPicks") or SECRET_KEY.search(k):
+                    skipped.append(str(k))
+                    continue
+                if k not in have:
+                    skipped.append(k)
+                    continue
+                try:
+                    updates[k] = _coerce_setting_value(have[k], v)
+                except ValueError:
+                    skipped.append(k)
+            if not updates:
+                return False, "none of the preset settings match the running mode"
+            _rpc_call_batch(cfg, [("SetModeScriptSettings", (updates,))])
+            label = str(args.get("name") or "preset").strip()[:40]
+            msg = "applied %s live (%d setting(s)" % (label, len(updates))
+            if skipped:
+                msg += ", %d skipped" % len(skipped)
+            return True, short_msg(msg + ")")
+        if cmd == "startmatch":
+            mk = str(args.get("matchKey") or "").strip()
+            if not L.MATCH_KEY_RE.fullmatch(mk):
+                return False, "invalid matchKey"
+            up = cfg.get("upload") or {}
+            if up.get("match_key") and not up.get("match_key_file"):
+                return False, ("match ID not changed: it is fixed in the agent's config (upload.match_key). "
+                               "Remove that to set it from the site")
+            # Ask the game first: if it is off, nothing changes, the match ID included.
+            have = _rpc_call_batch(cfg, [("GetModeScriptSettings", ())])[0]
+            have = have if isinstance(have, dict) else {}
+            updates = {}
+            ev = _CTRL_RE.sub("", str(args.get("event") or "")).strip()[:80]
+            rd = _CTRL_RE.sub("", str(args.get("round") or "")).strip()[:80]
+            if ev and "S_EventName" in have:
+                updates["S_EventName"] = ev
+            if rd and "S_RoundName" in have:
+                updates["S_RoundName"] = rd
+            roster = args.get("roster") if isinstance(args.get("roster"), list) else []
+            clean_roster = []
+            for entry in roster[:128]:
+                if not isinstance(entry, dict):
+                    continue
+                login = str(entry.get("login") or "").strip()
+                if not LOGIN_RE.fullmatch(login):
+                    continue
+                name = re.sub(r"[,:;<>&\"]", "", _CTRL_RE.sub("", str(entry.get("name") or login))).strip()[:32] or login
+                clean_roster.append((login, name))
+            if clean_roster and "S_Roster" in have:
+                updates["S_Roster"] = ",".join("%s:%s" % (lg, nm) for lg, nm in clean_roster)
+            whitelist_flag = args.get("whitelist")
+            guest_calls = []
+            if whitelist_flag is True:
+                guest_calls = _guest_changes(cfg, have, clean_roster)
+            elif whitelist_flag is False:
+                guest_calls = _guest_changes(cfg, have, [])
+            try:
+                before = _write_match_key(cfg, mk)
+            except OSError as e:
+                return False, "match ID not changed: could not write its file (%s)" % type(e).__name__
+            problem = _panel_match_key_problem(cfg, mk) if power_ready(cfg.get("power")) else ""
+            if problem:
+                _restore_match_key(cfg, before)
+                return False, problem
+            try:
+                if updates:
+                    _rpc_call_batch(cfg, [("SetModeScriptSettings", (updates,))])
+                if guest_calls:
+                    _rpc_call_best_effort(cfg, guest_calls)
+            except Exception:
+                _restore_match_key(cfg, before)
+                raise
+            return True, short_msg("match %s active (%d player(s)%s)" % (
+                mk, len(clean_roster), ", guest list updated" if guest_calls else ""))
+        return False, "not supported by this agent"
+    except xmlrpclib.Fault as e:
+        return False, short_msg("server said: %s" % e.faultString)
+    except (OSError, ConnectionError, RuntimeError, struct.error, xmlrpclib.Error, ExpatError) as e:
+        return False, short_msg("server not reachable (%s)" % type(e).__name__)
+
+
+def run_live_command(cfg, cmd, args, age_ms):
+    """Runs live match controls via local panel (when configured) or direct XML-RPC (when live_controls is enabled)."""
+    has_panel = power_ready(cfg.get("power"))
+    has_xmlrpc = bool(cfg.get("live_controls"))
+    if not has_panel and not has_xmlrpc:
+        return False, "not supported by this agent"
+    if isinstance(age_ms, (int, float)) and not isinstance(age_ms, bool) and age_ms > LIVE_MAX_AGE_MS:
+        return False, "too old, not run"
+    args = args if isinstance(args, dict) else {}
+
+    if has_panel:
+        pw = cfg["power"]
+        sid = urllib.parse.quote(pw["server_id"], safe="")
+        # For startmatch / apply_preset (not on legacy panel /api/live), check scrims guard then run via XML-RPC.
+        if cmd in ("startmatch", "apply_preset"):
+            ok, d = panel_json(pw, "GET", "server/" + sid)
+            if not ok:
+                return False, d
+            if d.get("scrims"):
+                return False, "this server is run by the scrim bot right now"
+            return run_xmlrpc_live_command(cfg, cmd, args)
+        if cmd not in PANEL_LIVE_CMDS:
+            return False, "not supported by this agent"
+        body = {"cmd": cmd}
+        if cmd == "say":
+            text = args.get("text")
+            if not isinstance(text, str) or not text.strip():
+                return False, "message missing"
+            body["text"] = text
+        elif cmd == "setnext":
+            idx = args.get("index")
+            if isinstance(idx, bool) or not isinstance(idx, int) or not 0 <= idx <= 999:
+                return False, "map index missing"
+            body["index"] = idx
+        elif cmd in ("kick", "ban", "unban", "spec", "unspec", "guest", "points"):
+            login = str(args.get("login") or "").strip()
+            if not LOGIN_RE.fullmatch(login):
+                return False, "invalid player login"
+            body["login"] = login
+            if cmd in ("kick", "ban") and isinstance(args.get("text"), str) and args["text"].strip():
+                body["text"] = args["text"][:100]
+            elif cmd == "points":
+                pts = args.get("points")
+                if isinstance(pts, bool) or not isinstance(pts, int) or not -9999 <= pts <= 9999:
+                    return False, "invalid points value"
+                body["points"] = pts
+        elif cmd == "setting":
+            name = str(args.get("name") or "").strip()
+            if not name or SECRET_KEY.search(name):
+                return False, "setting not allowed"
+            body["name"] = name
+            body["value"] = args.get("value", "")
+        ok, d = panel_json(pw, "GET", "server/" + sid)
+        if not ok:
+            return False, d
+        if d.get("scrims"):
+            return False, "this server is run by the scrim bot right now"
+        ok, d = panel_json(pw, "POST", "live/" + sid, body)
+        if not ok:
+            return False, d
+        return True, short_msg(d.get("done")) or "%s sent" % cmd
+
+    return run_xmlrpc_live_command(cfg, cmd, args)
+
+
+def run_command(cfg, cmd):
+    if cmd in POWER_CMDS and power_ready(cfg.get("power")):
+        return panel_power(cfg["power"], cmd)
+    return False, "not supported by this agent"
+
+
+def post_result(store, cid, ok, message, data=None):
+    """Retry the RESULT a few times; the command itself is never run again."""
+    body = {"ok": bool(ok), "message": message}
+    if data is not None:
+        body["data"] = data
+    for attempt in range(RESULT_TRIES):
+        code, text, retry = store.site.post("/api/agent/commands/%d/result" % cid, body, MAX_RESULT_BYTES)
+        if 200 <= code < 300 or code == 409:
+            return True
+        if code == 400:
+            log("site refused the result of command %d (%s); dropped" % (cid, short(text)))
+            return False
+        if code == 401:
+            return False
+        if code == 429:
+            time.sleep(retry_after(retry))
+        else:
+            time.sleep(RESULT_BACKOFF * (2 ** attempt))
+    log("could not deliver the result of command %d; dropped (command not re-run)" % cid)
+    return False
+
+
+def poll_wait(hint):
+    try:
+        ms = int(hint)
+    except (TypeError, ValueError):
+        ms = POLL_DEFAULT_MS
+    return max(min(max(ms, POLL_MIN_MS), POLL_MAX_MS) / 1000.0, POLL_FLOOR)
+
+
+def poll_once(cfg, store, last):
+    """One poll + execution -> (new last id, seconds to wait)."""
+    code, text, retry = store.site.get("/api/agent/commands?after=%d" % last)
+    if code == 429:
+        return last, retry_after(retry)
+    if code == 401:
+        return last, POLL_FLOOR
+    if not 200 <= code < 300:
+        return last, 5.0 if code == 0 else 15.0
+    try:
+        data = json.loads(text)
+        cmds = data.get("commands") or []
+        hint = data.get("pollHint")
+        site_server_id = str(data.get("serverId") or "")
+    except (ValueError, AttributeError):
+        return last, poll_wait(None)
+    if site_server_id:
+        saved = load_state(cfg)
+        if saved["serverId"] and saved["serverId"] != site_server_id:
+            log("server id changed on site; resetting command cursor from %d to 0" % last)
+            last = 0
+            save_last_id(cfg, 0, site_server_id)
+            return 0, POLL_FLOOR
+        if not saved["serverId"]:
+            save_last_id(cfg, last, site_server_id)
+    batch_start = time.monotonic()
+    ran_any = False
+    valid_cmds = [c for c in cmds if isinstance(c, dict) and isinstance(c.get("id"), int) and not isinstance(c.get("id"), bool)]
+    for c in sorted(valid_cmds, key=lambda c: c["id"]):
+        if c["id"] <= last or store.stop:
+            continue                                   # old / repeated id: never run twice
+        last = c["id"]
+        save_last_id(cfg, last, site_server_id or None)    # BEFORE running: a crash never re-runs it
+        cmd = str(c.get("cmd") or "")
+        result_data = None
+        try:
+            raw_age = c.get("ageMs")
+            extra_ms = (time.monotonic() - batch_start) * 1000.0 if ran_any else 0.0
+            age = (raw_age + extra_ms) if (
+                isinstance(raw_age, (int, float)) and not isinstance(raw_age, bool)
+            ) else None
+            ran_any = True
+            if cmd in ("start", "stop", "restart", "apply_setup") and age is not None and age > POWER_MAX_AGE_MS:
+                ok, msg = False, "too old, not run"         # a stale start / stop / save must not fire
+            elif cmd in FILES_CMDS:
+                ok, msg, result_data = run_files_command(cfg, cmd, c.get("args"))
+            elif cmd in LIVE_CMDS:
+                ok, msg = run_live_command(cfg, cmd, c.get("args"), age)
+            else:
+                ok, msg = run_command(cfg, cmd)
+        except Exception as e:
+            ok, msg, result_data = False, "agent error (%s)" % type(e).__name__, None
+        log("command %d %s by %s: %s" % (last, cmd[:30], str(c.get("by") or "?")[:40], "ok" if ok else msg))
+        post_result(store, last, ok, msg, result_data)
+    return last, poll_wait(hint)
+
+
+def command_loop(cfg, store):
+    """Own thread; needs only the site, never the game connection."""
+    last = load_last_id(cfg)
+    wait = 0.0
+    while not store.stop:
+        store.site_stop.wait(wait)
+        if store.stop:
+            break
+        if store.site.paused():
+            wait = 1.0
+            continue
+        try:
+            last, wait = poll_once(cfg, store, last)
+        except Exception as e:
+            log("command loop error: %r" % e)
+            wait = 5.0
+
+
+# ---------------------------------------------------------------- chat (callback connection)
+
+class ChatTap:
+    def __init__(self, store, gbx):
+        self.store = store
+        self.gbx = gbx
+        self.names = {}
+        try:
+            for p in gbx.call("GetPlayerList", 200, 0, 1) or []:
+                if p.get("Login"):
+                    self.names[p["Login"]] = strip(p.get("NickName") or p["Login"])
+        except Exception:
+            pass
+
+    def name(self, login):
+        if login not in self.names:
+            try:
+                self.gbx.sock.settimeout(5.0)
+                self.names[login] = strip((self.gbx.call("GetPlayerInfo", login, 1) or {}).get("NickName") or login)
+            except (xmlrpclib.Fault, xmlrpclib.ProtocolError, ValueError, TypeError, KeyError):
+                self.names[login] = login
+            finally:
+                try:
+                    self.gbx.sock.settimeout(None)
+                except OSError:
+                    pass
+        return self.names[login]
+
+    def handle(self, data):
+        """Logs bad chat callbacks, but lets socket/transport errors propagate so run() cleanly reconnects."""
+        try:
+            params, method = xmlrpclib.loads(data)
+            if method == "ManiaPlanet.PlayerChat" and len(params) >= 3:
+                uid, login, text = params[0], params[1], str(params[2])
+                if uid == 0 or not login or not text.strip():
+                    return                                  # the server's own lines (lvyctl's too)
+                if text.lstrip().startswith("/"):
+                    return                                  # server commands can carry secrets: never sent
+                self.store.chat(login, self.name(login), text, "chat")
+            elif method == "ManiaPlanet.PlayerConnect" and params:
+                login = params[0]
+                self.names.pop(login, None)
+                self.store.chat(login, self.name(login), "joined", "join")
+            elif method == "ManiaPlanet.PlayerDisconnect" and params:
+                login = params[0]
+                name = self.names.pop(login, None) or login
+                self.store.chat(login, name, "left", "leave")
+        except (OSError, ConnectionError, TimeoutError):
+            raise
+        except Exception as e:
+            log("skipped a bad chat callback: %r" % e)
+
+
+def run(cfg, store):
+    delay = cfg["reconnect_seconds"]
+    while True:
+        gbx = None
+        try:
+            gbx = L.GbxRemote(cfg["server"]["host"], cfg["server"]["port"])
+            L.handshake(gbx, cfg)
+            tap = ChatTap(store, gbx)
+            log("connected to %s:%s" % (cfg["server"]["host"], cfg["server"]["port"]))
+            delay = cfg["reconnect_seconds"]
+            for data in gbx.frames():
+                L.handle_frame(store, cfg, data)
+                tap.handle(data)
+        except KeyboardInterrupt:
+            raise
+        except Exception as e:
+            log("connection lost (%s: %s), retry in %.0fs" % (type(e).__name__, e, delay))
+            time.sleep(delay)
+            delay = min(delay * 2, 60)
+        finally:
+            if gbx is not None:
+                try:
+                    gbx.sock.close()
+                except OSError:
+                    pass
+
+
+# ---------------------------------------------------------------- main
+
+def check(cfg):
+    if not site_ready(cfg["site"]):
+        print("check failed: set site.url (https://...) and site.key in the config", file=sys.stderr)
+        return 1
+    files_probe_due(cfg)
+    live_probe_due(cfg)
+    caps = capabilities(cfg)
+    print("setup commands (filesMode):", "on" if caps["filesMode"] else "off")
+    print("match controls (live):", "on" if caps["live"] else "off")
+    gbx = None
+    try:
+        gbx = L.GbxRemote(cfg["server"]["host"], cfg["server"]["port"])
+        L.handshake(gbx, cfg)
+        print("server:", gbx.call("GetServerName"))
+        st = site_status(gbx, capabilities(cfg))
+        print("mode script:", st.get("script"))
+        print("map:", st.get("map"))
+        print("players:", len(st["players"]))
+    except Exception as e:
+        print("check failed (game server): %r" % e, file=sys.stderr)
+        return 1
+    finally:
+        if gbx is not None:
+            try:
+                gbx.sock.close()
+            except OSError:
+                pass
+    code, text, _ = Site(cfg["site"]["url"], cfg["site"]["key"]).post(
+        "/api/agent/status", fit_status({**st, "at": ms_iso()}), MAX_STATUS_BYTES)
+    print("site: HTTP %s %s" % (code, short(text) if not 200 <= code < 300 else "ok"))
+    return 0 if 200 <= code < 300 else 1
+
+
+def main(argv):
+    args = [a for a in argv[1:] if not a.startswith("--")]
+    if not args:
+        print(__doc__)
+        return 2
+    cfg = load_agent_config(args[0])
+    if cfg["server"]["host"] not in ("127.0.0.1", "localhost", "::1"):
+        print("WARNING: XML-RPC is plain text; %s is not loopback, the password crosses the network readable."
+              % cfg["server"]["host"], file=sys.stderr)
+    site_url = cfg["site"]["url"]
+    if site_url.startswith("http://") and urllib.parse.urlparse(site_url).hostname not in LOOPBACK:
+        print("WARNING: site.url uses plain HTTP (%s); the agent key crosses the network readable. Use https://."
+              % site_url, file=sys.stderr)
+    pw = cfg["power"]
+    if any(pw.values()) and not power_ready(pw):
+        why = ("panel_url must be on this machine (127.0.0.1 / localhost)"
+               if pw["panel_url"] and not panel_loopback(pw["panel_url"])
+               else "power needs panel_url, panel_token and server_id")
+        print("WARNING: start / stop / restart disabled: %s" % why, file=sys.stderr)
+    if "--check" in argv:
+        return check(cfg)
+    lock = L.take_lock(cfg["out_dir"])
+    if not lock:
+        return 1
+    store = AgentStore(cfg)
+    if cfg["upload"]["url"]:
+        threading.Thread(target=store.uploader, daemon=True).start()
+        store.wake.set()
+        if cfg["upload"]["status"]:
+            if L.status_url(cfg):
+                threading.Thread(target=L.status_loop, args=(cfg, store), daemon=True).start()
+            else:
+                log("upload.status is on but the url does not end in /rounds: set upload.status_url")
+    workers = []
+    if site_ready(cfg["site"]):
+        for target, t_args in (
+            (store.site_uploader, ()),
+            (status_loop, (cfg, store)),
+            (command_loop, (cfg, store)),
+        ):
+            th = threading.Thread(target=target, args=t_args, daemon=True)
+            th.start()
+            workers.append(th)
+    else:
+        log("site.url / site.key not set: running as the plain listener")
+    try:
+        run(cfg, store)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        store.stop = True
+        store.site_stop.set()
+        for th in workers:
+            th.join(timeout=10)
+        L.release_lock(lock)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

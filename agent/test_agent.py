@@ -1,0 +1,1045 @@
+"""Offline test of lvy_agent.py v4: fake GBXRemote server + fake TMAsia site.
+
+    python test_agent.py
+"""
+import http.server
+import json
+import os
+import re
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import xmlrpc.client as xmlrpclib
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import tmasiaserv_agent as A
+import tmasiaserv_listener as L
+
+A.EVENTS_INTERVAL = 0.3
+A.STATUS_SECONDS = 0.5
+A.PAUSE_401 = 1
+tmp = tempfile.mkdtemp()
+ok = 0
+
+
+def check(cond, what):
+    global ok
+    if not cond:
+        raise AssertionError(what)
+    ok += 1
+    print("  ok", what)
+
+
+def cb(name, payload):
+    return xmlrpclib.dumps((name, [json.dumps(payload)]), methodname="ManiaPlanet.ModeScriptCallbackArray").encode()
+
+
+def rpc(method, *params):
+    return xmlrpclib.dumps(params, methodname=method).encode()
+
+
+CALLBACKS = [
+    rpc("ManiaPlanet.PlayerConnect", "loginA", False),
+    rpc("ManiaPlanet.PlayerChat", 5, "loginA", "hello $f00world", False),
+    rpc("ManiaPlanet.PlayerChat", 0, "", "server line", False),
+    rpc("ManiaPlanet.PlayerChat", 5, "loginA", "/secretcmd hunter2", False),
+    rpc("ManiaPlanet.PlayerChat", 6, "loginB", "same", False),
+    rpc("ManiaPlanet.PlayerChat", 6, "loginB", "same", False),
+    cb("TMID.Cup.RoundResult", {"eventName": "Test Cup", "matchId": "srv-20260101-120000", "mapUid": "uid",
+                                "roundName": "R1", "mapName": "Map A", "round": 2, "valid": True,
+                                "players": [{"login": "loginA", "name": "Alice", "position": 1, "time": 41234}]}),
+    cb("TMID.Match.End", {"eventName": "Test Cup", "matchId": "srv-20260101-120000", "reason": "winners"}),
+    cb("TMID.Duo.Result", {"eventName": "Duo", "mapName": "Map C",
+                           "teams": [{"name": "Team One", "position": 1, "cps": 55, "driveMs": 3000000}]}),
+    rpc("ManiaPlanet.PlayerDisconnect", "loginB", "quit"),
+]
+
+# ---- fake GBXRemote server
+gsock = socket.socket()
+gsock.bind(("127.0.0.1", 0))
+gsock.listen(8)
+GPORT = gsock.getsockname()[1]
+state = {"auths": [], "calls": [], "pushes": 0}
+ANSWERS = {"GetServerName": "$o$f00Fake Server", "GetScriptName": {"CurrentValue": "Modes/CompBasic-CupF.Script.txt"},
+           "GetCurrentMapInfo": {"Name": "Map A", "UId": "uid"}, "GetCurrentMapIndex": 1,
+           "GetMapList": [{"Name": "Map A"}, {"Name": "Map B"}],
+           "GetPlayerList": [{"Login": "loginA", "NickName": "$o$f00Alice", "PlayerId": 5, "SpectatorStatus": 0},
+                             {"Login": "loginB", "NickName": "Bob", "PlayerId": 6, "SpectatorStatus": 1}],
+           "GetPlayerInfo": {"NickName": "Zed"},
+           "GetServerPassword": "join-secret", "GetServerPasswordForSpectator": ""}
+
+
+def serve(c):
+    c.sendall(struct.pack("<I", 11) + b"GBXRemote 2")
+
+    def rd(n):
+        b = b""
+        while len(b) < n:
+            ch = c.recv(n - len(b))
+            if not ch:
+                raise EOFError
+            b += ch
+        return b
+    try:
+        pushed = False
+        while True:
+            size, handle = struct.unpack("<II", rd(8))
+            params, method = xmlrpclib.loads(rd(size))
+            state["calls"].append(method)
+            if method == "Authenticate":
+                state["auths"].append(tuple(params))
+            if method == "TriggerModeScriptEventArray":
+                resp = xmlrpclib.dumps(xmlrpclib.Fault(-1000, "no"), methodresponse=True).encode()
+            else:
+                ans = ANSWERS.get(method, True)
+                if method == "GetPlayerInfo":
+                    ans = {"NickName": {"loginA": "$o$f00Alice", "loginB": "Bob"}.get(params[0], "Zed")}
+                resp = xmlrpclib.dumps((ans,), methodresponse=True).encode()
+            c.sendall(struct.pack("<II", len(resp), handle) + resp)
+            if method == "TriggerModeScriptEventArray" and not pushed:
+                pushed = True
+                for body in CALLBACKS:
+                    c.sendall(struct.pack("<II", len(body), 0x7FFFFFFF) + body)
+                    state["pushes"] += 1
+    except (EOFError, OSError):
+        pass
+
+
+def accept():
+    while True:
+        c, _ = gsock.accept()
+        threading.Thread(target=serve, args=(c,), daemon=True).start()
+
+
+threading.Thread(target=accept, daemon=True).start()
+
+# ---- fake site (mirrors lib/agentProtocol.ts)
+KEY = "lvy_" + "a1b2c3d4" * 4
+STATUS_KEYS = {"online", "mode", "script", "map", "mapUid", "mapIndex", "players", "passwordSet", "locked",
+               "specPasswordSet", "capabilities", "maps", "serverName", "matchKey", "agentVersion", "at"}
+PLAYER_KEYS = {"login", "name", "spectator", "points"}
+CAP_KEYS = {"filesMode", "live", "joinSettings", "restart", "start", "stop"}
+CHAT_KEYS = {"at", "login", "name", "text", "kind"}
+ISO = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)$")
+site = {"statuses": [], "attempts": [], "stored": [], "chat": [], "errors": [], "n_events": 0, "mode": "normal",
+        "cmds": [], "ignore_after": False, "poll_hint": 100, "polls": [], "results": [], "result_fail": {}}
+
+
+def secret_key(o):
+    if isinstance(o, dict):
+        return any((re.search("password|secret|token", k, re.I) and k not in ("passwordSet", "specPasswordSet"))
+                   or secret_key(v) for k, v in o.items())
+    if isinstance(o, list):
+        return any(secret_key(v) for v in o)
+    return False
+
+
+class H(http.server.BaseHTTPRequestHandler):
+    def reply(self, code, body=None, headers=None):
+        data = json.dumps(body or {}).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_POST(self):
+        raw = self.rfile.read(int(self.headers["Content-Length"]))
+        if self.headers.get("X-TMAsiaServ-Agent-Version") != "1":
+            return self.reply(400, {"error": "version"})
+        if self.headers.get("X-TMAsiaServ-Agent-Key") != KEY:
+            return self.reply(401, {"error": "Invalid agent key."})
+        if self.headers.get("Content-Type") != "application/json":
+            site["errors"].append("content-type")
+        body = json.loads(raw)
+        if secret_key(body):
+            site["errors"].append("secret key name")
+            return self.reply(400, {"error": "Passwords and secrets must never be sent to the site."})
+        if self.path == "/api/agent/status":
+            bad = set(body) - STATUS_KEYS
+            for p in body.get("players", []):
+                bad |= set(p) - PLAYER_KEYS
+            bad |= set(body.get("capabilities") or {}) - CAP_KEYS
+            if bad or "online" not in body or ("at" in body and not ISO.match(body["at"])):
+                site["errors"].append("status refused: %s" % sorted(bad))
+                return self.reply(400, {"error": "bad status %s" % sorted(bad)})
+            site["statuses"].append(body)
+            return self.reply(200, {"ok": True})
+        if self.path == "/api/agent/events":
+            site["attempts"].append(body)
+            bad = set(body) - {"records", "chat", "commandResults"}
+            recs, chat = body.get("records", []), body.get("chat", [])
+            if bad or not (recs or chat) or len(recs) > 100 or len(chat) > 200:
+                site["errors"].append("events refused")
+                return self.reply(400, {"error": "bad events"})
+            for c in chat:
+                if set(c) - CHAT_KEYS or c.get("kind") not in ("chat", "report", "join", "leave") or not ISO.match(c.get("at", "")):
+                    site["errors"].append("chat shape %s" % c)
+                    return self.reply(400, {"error": "bad chat"})
+            for r in recs:
+                if r.get("kind") not in ("cup-round", "ta-map", "match-start", "map-start", "match-end", "duo-result"):
+                    site["errors"].append("record kind")
+                    return self.reply(400, {"error": "bad record"})
+            site["n_events"] += 1
+            if site["mode"] == "normal":
+                if site["n_events"] == 1:
+                    return self.reply(429, {"error": "rate"}, {"Retry-After": "1"})
+                if site["n_events"] == 2:
+                    return self.reply(500, {"error": "boom"})
+            site["stored"].extend(recs)
+            site["chat"].extend(chat)
+            return self.reply(200, {"accepted": len(recs) + len(chat)})
+        m = re.match(r"^/api/agent/commands/(\d+)/result$", self.path)
+        if m:
+            cid = int(m.group(1))
+            if set(body) - {"ok", "message", "data"} or not isinstance(body.get("ok"), bool):
+                site["errors"].append("result shape %s" % body)
+                return self.reply(400, {"error": "bad result"})
+            if site["result_fail"].get(cid, 0) > 0:
+                site["result_fail"][cid] -= 1
+                return self.reply(500, {"error": "boom"})
+            if any(r[0] == cid for r in site["results"]):
+                return self.reply(409, {"error": "already there"})
+            site["results"].append((cid, body))
+            return self.reply(200, {"ok": True})
+        self.reply(404)
+
+    def do_GET(self):
+        if self.headers.get("X-TMAsiaServ-Agent-Version") != "1" or self.headers.get("X-TMAsiaServ-Agent-Key") != KEY:
+            return self.reply(401, {"error": "Invalid agent key."})
+        m = re.match(r"^/api/agent/commands\?after=(\d+)$", self.path)
+        if not m:
+            return self.reply(404)
+        after = int(m.group(1))
+        site["polls"].append((time.time(), after))
+        cmds = [c for c in site["cmds"] if site["ignore_after"] or c["id"] > after]
+        self.reply(200, {"commands": cmds, "pollHint": site["poll_hint"]})
+
+    def log_message(self, *a):
+        pass
+
+
+httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+threading.Thread(target=httpd.serve_forever, daemon=True).start()
+SITE = "http://127.0.0.1:%d/" % httpd.server_address[1]     # trailing slash on purpose
+
+out = os.path.join(tmp, "data")
+cfgpath = os.path.join(tmp, "agent.json")
+cfg_raw = {"server": {"host": "127.0.0.1", "port": GPORT, "login": "SuperAdmin", "password": "pw-test"},
+           "name": "testsrv", "out_dir": out, "reconnect_seconds": 1, "site": {"url": SITE, "key": KEY}}
+json.dump(cfg_raw, open(cfgpath, "w"))
+
+print("--check")
+r = subprocess.run([sys.executable, os.path.join(HERE, "tmasiaserv_agent.py"), cfgpath, "--check"],
+                   capture_output=True, text=True, timeout=30)
+check(r.returncode == 0 and "site: HTTP 200" in r.stdout, "check posts a status and prints the HTTP result")
+check("Fake Server" in r.stdout and "CompBasic-CupF" in r.stdout, "check prints server / mode")
+check(KEY not in r.stdout + r.stderr and "pw-test" not in r.stdout + r.stderr, "check prints neither key nor password")
+check(len(site["statuses"]) == 1, "check sent exactly one status")
+bad = dict(cfg_raw, site={"url": SITE, "key": "lvy_" + "0" * 32})
+json.dump(bad, open(os.path.join(tmp, "bad.json"), "w"))
+r = subprocess.run([sys.executable, os.path.join(HERE, "tmasiaserv_agent.py"), os.path.join(tmp, "bad.json"), "--check"],
+                   capture_output=True, text=True, timeout=30)
+check(r.returncode == 1 and "HTTP 401" in r.stdout, "check exits 1 on a rejected key")
+site["statuses"].clear()
+
+print("run")
+cfg = A.load_agent_config(cfgpath)
+check(cfg["site"]["url"] == SITE.rstrip("/") and cfg["upload"]["url"] == "", "site config loaded, trailing / stripped")
+lock = L.take_lock(out)
+store = A.AgentStore(cfg)
+threading.Thread(target=store.site_uploader, daemon=True).start()
+threading.Thread(target=A.status_loop, args=(cfg, store), daemon=True).start()
+threading.Thread(target=A.run, args=(cfg, store), daemon=True).start()
+deadline = time.time() + 25
+while time.time() < deadline and not (len(site["chat"]) >= 5 and len(site["stored"]) >= 3 and site["statuses"]):
+    time.sleep(0.2)
+time.sleep(1)
+store.stop = True
+store.site_stop.set()
+
+st = site["statuses"][0]
+check(st["online"] is True and set(st) <= STATUS_KEYS, "status uses only allowed fields")
+check(st["players"] == [{"login": "loginA", "name": "Alice", "spectator": False},
+                        {"login": "loginB", "name": "Bob", "spectator": True}], "status players (names stripped)")
+check(st["script"].endswith("CompBasic-CupF.Script.txt") and st["map"] == "Map A" and st["mapUid"] == "uid"
+      and st["mapIndex"] == 1 and st["maps"] == ["Map A", "Map B"] and st["serverName"] == "Fake Server", "status fields")
+check(st["passwordSet"] is True and st["specPasswordSet"] is False, "password flags are booleans")
+check(st["capabilities"] == dict.fromkeys(CAP_KEYS, False), "capabilities all false")
+check(ISO.match(st["at"]) and re.search(r"\.\d{3}Z$", st["at"]), "status at has milliseconds")
+check("kind" not in st and not site["errors"], "no kind field; site saw no errors: %s" % site["errors"])
+check(state["calls"].count("Authenticate") >= 2, "status used its own XML-RPC connection")
+blob = json.dumps(site["statuses"] + site["attempts"])
+check("join-secret" not in blob and "pw-test" not in blob and KEY not in blob, "no password / key values sent")
+check(not re.search(r"password|secret|token", blob.replace("passwordSet", "").replace("specPasswordSet", ""), re.I),
+      "no password-ish field names")
+
+texts = [(c["kind"], c["login"], c["name"], c["text"]) for c in site["chat"]]
+check(texts[0] == ("join", "loginA", "Alice", "joined"), "join line")
+check(("chat", "loginA", "Alice", "hello $f00world") in texts, "chat line, nickname stripped, text as typed")
+check(all(t[3] != "server line" for t in texts) and all(not t[3].startswith("/") for t in texts),
+      "server lines and /commands skipped")
+check([t for t in texts if t[3] == "same"] == [("chat", "loginB", "Bob", "same")] * 2, "two identical lines both sent")
+check(texts[-1] == ("leave", "loginB", "Bob", "left"), "leave line")
+check(all(re.search(r"\.\d{3}Z$", c["at"]) for c in site["chat"]), "chat at has milliseconds")
+check(len(site["chat"]) == 5, "5 chat lines stored once (got %d)" % len(site["chat"]))
+
+kinds = [r["kind"] for r in site["stored"]]
+check(sorted(kinds) == ["cup-round", "duo-result", "match-end"], "records arrive once: %s" % kinds)
+cup = [r for r in site["stored"] if r["kind"] == "cup-round"][0]
+check(cup["receivedAt"].endswith("+00:00") and cup["matchId"] == "srv-20260101-120000" and cup["mapUid"] == "uid"
+      and cup["players"][0]["login"] == "loginA" and cup["serverName"] == "testsrv", "record keeps recorder shape")
+check(site["stored"][-1]["kind"] != "match-start" and any(r["kind"] == "duo-result" and r["teams"] for r in site["stored"]),
+      "Duo result sent as duo-result")
+first = site["attempts"][0]
+check(site["attempts"][1] == first and site["attempts"][2] == first, "429 and 500 retries re-sent the batch unchanged")
+check(site["n_events"] >= 3 and not any(c["at"] is None for c in first["chat"]), "429 once + 500 once, then 200")
+check(os.path.getsize(os.path.join(out, "site-pending.jsonl")) == 0, "queue empty after delivery")
+check(os.path.exists(os.path.join(out, "rounds.jsonl")) and os.path.exists(os.path.join(out, "duo.jsonl")),
+      "local files still written")
+
+print("restart survival")
+site["mode"] = "down"
+out2 = os.path.join(tmp, "data2")
+cfg2 = dict(cfg, out_dir=out2, site={"url": "http://127.0.0.1:1", "key": KEY})
+s1 = A.AgentStore(cfg2)
+s1.chat("loginZ", "Zed", "queued before restart", "chat")
+s1.append_json("matches.jsonl", {"receivedAt": "2026-01-01T00:00:00+00:00", "kind": "match-start"})
+s1.stop = False
+s1.drain_site()                                    # unreachable: kept
+check(len(open(os.path.join(out2, "site-pending.jsonl")).read().splitlines()) == 2, "queue kept while the site is unreachable")
+site["mode"] = "ok"
+site["stored"].clear()
+site["chat"].clear()
+cfg3 = dict(cfg2, site={"url": SITE.rstrip("/"), "key": KEY})
+s2 = A.AgentStore(cfg3)                            # a new process reads the same file
+s2.drain_site()
+check([c["text"] for c in site["chat"]] == ["queued before restart"] and [r["kind"] for r in site["stored"]] == ["match-start"],
+      "queue survives a restart and is delivered")
+check(os.path.getsize(os.path.join(out2, "site-pending.jsonl")) == 0, "queue empty after the restart drain")
+
+print("batching + bad items + 401")
+for i in range(250):
+    s2.chat("loginZ", "Zed", "line %d" % i, "chat")
+site["chat"].clear()
+n_before = len(site["attempts"])
+s2.drain_site()
+check(len(site["chat"]) == 250 and all(len(a.get("chat", [])) <= 200 for a in site["attempts"][n_before:]),
+      "250 chat lines split into batches of at most 200")
+site["chat"].clear()
+s2.chat("loginZ", "Zed", "good 1", "chat")
+s2.site_enqueue("chat", {"login": "x", "name": "x", "text": "t", "kind": "bogus", "at": "2026-01-01T00:00:00.000Z"})
+s2.chat("loginZ", "Zed", "good 2", "chat")
+s2.drain_site()
+check([c["text"] for c in site["chat"]] == ["good 1", "good 2"] and os.path.getsize(os.path.join(out2, "site-pending.jsonl")) == 0,
+      "a 400 drops only the bad item (batch split), the rest arrives")
+s3 = A.AgentStore(dict(cfg3, out_dir=os.path.join(tmp, "data3"), site={"url": SITE.rstrip("/"), "key": "lvy_" + "0" * 32}))
+s3.chat("loginZ", "Zed", "kept on 401", "chat")
+check(s3.drain_site() == 0 and s3.site.paused(), "401 pauses site uploads")
+check(len(open(os.path.join(tmp, "data3", "site-pending.jsonl")).read().splitlines()) == 1, "401 keeps the queue")
+time.sleep(A.PAUSE_401 + 0.2)
+check(not s3.site.paused(), "pause ends, retry allowed")
+
+print("commands: start / stop / restart through the panel")
+PTOKEN = "panel-token-" + "z9y8x7w6" * 2
+panel = {"calls": [], "bad_token": 0}
+
+
+class PH(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        raw = self.rfile.read(int(self.headers["Content-Length"]))
+        body = json.loads(raw)
+        if self.headers.get("X-Panel-Token") != PTOKEN:
+            panel["bad_token"] += 1
+            code, out = 401, {"error": "bad token"}
+        else:
+            panel["calls"].append((self.path, body))
+            if body.get("action") == "restart":
+                code, out = 400, {"error": "the Finalist test server is running: stop it first " + "x" * 400}
+            else:
+                code, out = 200, {"ok": True, "state": "active"}
+        data = json.dumps(out).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *a):
+        pass
+
+
+phttpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), PH)
+threading.Thread(target=phttpd.serve_forever, daemon=True).start()
+PURL = "http://127.0.0.1:%d" % phttpd.server_address[1]
+
+# poll_wait clamps (real constants)
+check(A.poll_wait(None) == 15.0 and A.poll_wait("x") == 15.0, "pollHint missing -> 15 s")
+check(A.poll_wait(100) == 1.6 and A.poll_wait(2000) == 2.0 and A.poll_wait(999999) == 60.0,
+      "pollHint clamped 1000..60000 ms, never faster than 40 polls a minute")
+
+# config
+dead = socket.socket()
+dead.bind(("127.0.0.1", 0))
+DEADPORT = dead.getsockname()[1]
+dead.close()                                          # nothing listens here: the game server is "off"
+pw_ok = {"panel_url": PURL + "/", "panel_token": PTOKEN, "server_id": "comp1"}
+raw_p = dict(cfg_raw, out_dir=os.path.join(tmp, "pdata"), power=pw_ok,
+             server={"host": "127.0.0.1", "port": DEADPORT, "login": "SuperAdmin", "password": "pw-test"})
+json.dump(raw_p, open(os.path.join(tmp, "p.json"), "w"))
+cfgP = A.load_agent_config(os.path.join(tmp, "p.json"))
+check(cfgP["power"] == {"panel_url": PURL, "panel_token": PTOKEN, "server_id": "comp1"}, "power block loaded")
+check(A.capabilities(cfgP) == {"filesMode": False, "live": False, "joinSettings": False, "restart": True,
+                               "start": True, "stop": True},
+      "capabilities start / stop / restart true when power is configured")
+check(A.capabilities(cfg)["start"] is False and cfg["power"]["panel_url"] == "", "capabilities false without a power block")
+for bad_pw, why in ((dict(pw_ok, panel_token=""), "no token"), (dict(pw_ok, server_id=""), "no server_id"),
+                    (dict(pw_ok, panel_url=""), "no url"),
+                    (dict(pw_ok, panel_url="http://192.168.1.5:8090"), "non-loopback ip"),
+                    (dict(pw_ok, panel_url="http://panel.example.com"), "non-loopback host"),
+                    (dict(pw_ok, panel_url="ftp://127.0.0.1"), "wrong scheme")):
+    c = dict(cfgP, power=bad_pw)
+    check(not A.power_ready(bad_pw) and A.capabilities(c) == A.CAPABILITIES, "power refused: %s" % why)
+r = A.run_command(dict(cfgP, power=dict(pw_ok, panel_url="http://192.168.1.5:8090")), "start")
+check(r == (False, "not supported by this agent") and not panel["calls"], "non-loopback panel_url: nothing sent to it")
+
+# fast polling for the tests
+A.POLL_MIN_MS, A.POLL_FLOOR, A.RESULT_BACKOFF = 50, 0.05, 0.05
+site["errors"].clear()
+site["cmds"] = [{"id": 1, "cmd": "start", "args": {}, "by": "alice"}, {"id": 2, "cmd": "stop", "args": {}, "by": "alice"},
+                {"id": 3, "cmd": "setSettings", "args": {"S_X": 1}, "by": "bob"},
+                {"id": 4, "cmd": "restart", "args": {}, "by": "alice"}]
+site["result_fail"] = {1: 2}                          # the result of command 1 fails twice with 500, then arrives
+sP = A.AgentStore(cfgP)
+threading.Thread(target=sP.site_uploader, daemon=True).start()
+threading.Thread(target=A.status_loop, args=(cfgP, sP), daemon=True).start()   # game server is down
+threading.Thread(target=A.command_loop, args=(cfgP, sP), daemon=True).start()
+deadline = time.time() + 20
+while time.time() < deadline and len(site["results"]) < 4:
+    time.sleep(0.1)
+deadline = time.time() + 15
+while time.time() < deadline and not any(s_.get("online") is False for s_ in site["statuses"]):
+    time.sleep(0.1)
+time.sleep(0.5)
+n_polls_a = len(site["polls"])
+time.sleep(0.6)
+check(len(site["polls"]) > n_polls_a, "polling continues while the game server is down")
+sP.stop = True
+sP.site_stop.set()
+res = dict(site["results"])
+check(panel["calls"] == [("/api/power/comp1", {"action": "start"}), ("/api/power/comp1", {"action": "stop"}),
+                         ("/api/power/comp1", {"action": "restart"})],
+      "panel got start, stop, restart once each, in order: %s" % panel["calls"])
+check(panel["bad_token"] == 0, "panel token header sent on every call")
+check(res[1] == {"ok": True, "message": "start sent"} and res[2] == {"ok": True, "message": "stop sent"},
+      "results for start / stop: ok true, '<cmd> sent'")
+check(res[3] == {"ok": False, "message": "not supported by this agent"}, "unknown command -> ok false, not supported")
+check(res[4]["ok"] is False and res[4]["message"].startswith("the Finalist test server is running") and len(res[4]["message"]) == 300,
+      "panel error text relayed (max 300 chars)")
+check(sorted(res) == [1, 2, 3, 4] and not site["errors"], "result delivered after two 500s; site saw no errors: %s" % site["errors"])
+check(json.load(open(os.path.join(tmp, "pdata", "agent-state.json")))["lastCommandId"] == 4, "last id persisted")
+check(not os.path.exists(os.path.join(tmp, "pdata", "agent-state.json.tmp")), "state file written atomically")
+check(any(s_["online"] is False and s_["capabilities"]["start"] is True for s_ in site["statuses"]),
+      "status while the game server is off: online false, capabilities still true")
+check(site["polls"][0][1] == 0 and max(a for _, a in site["polls"]) == 4, "polls ask after=<last id>")
+blob = json.dumps(site["results"] + site["statuses"] + site["attempts"])
+check(PTOKEN not in blob, "panel token never sent to the site")
+
+# simulated restart + a repeat of old ids: nothing runs again
+site["ignore_after"] = True
+site["cmds"].append({"id": 2, "cmd": "stop", "args": {}, "by": "alice"})       # repeat of an old id
+before = len(panel["calls"])
+s2P = A.AgentStore(cfgP)
+threading.Thread(target=A.command_loop, args=(cfgP, s2P), daemon=True).start()
+time.sleep(1.0)
+check(len(panel["calls"]) == before and len(site["results"]) == 4,
+      "after a restart the old ids (incl. a repeat) are not run again")
+site["cmds"].append({"id": 5, "cmd": "stop", "args": {}, "by": "alice"})
+deadline = time.time() + 10
+while time.time() < deadline and len(site["results"]) < 5:
+    time.sleep(0.1)
+s2P.stop = True
+s2P.site_stop.set()
+check(panel["calls"][-1] == ("/api/power/comp1", {"action": "stop"}) and len(panel["calls"]) == before + 1,
+      "a new id after the restart runs exactly once")
+
+# crash safety: the id is saved before the command runs
+cfgC = dict(cfgP, out_dir=os.path.join(tmp, "cdata"))
+seen_state = []
+orig = A.run_command
+
+
+def spy(c, cmd):
+    seen_state.append(A.load_last_id(c))
+    return orig(c, cmd)
+
+
+A.run_command = spy
+site["cmds"] = [{"id": 9, "cmd": "start", "args": {}, "by": "x"}]
+site["ignore_after"] = False
+sC = A.AgentStore(cfgC)
+A.poll_once(cfgC, sC, 0)
+A.run_command = orig
+check(seen_state == [9], "last id already on disk while the command runs")
+
+# power not configured -> start is refused, panel untouched
+cfgN = dict(cfgP, power={"panel_url": "", "panel_token": "", "server_id": ""}, out_dir=os.path.join(tmp, "ndata"))
+site["cmds"] = [{"id": 1, "cmd": "start", "args": {}, "by": "x"}]
+site["results"].clear()
+before = len(panel["calls"])
+sN = A.AgentStore(cfgN)
+A.poll_once(cfgN, sN, 0)
+check(site["results"] == [(1, {"ok": False, "message": "not supported by this agent"})] and len(panel["calls"]) == before,
+      "power not configured: start -> ok false, panel untouched")
+
+# 409 on a result is fine; 401 on the poll pauses
+sN2 = A.AgentStore(dict(cfgN, out_dir=os.path.join(tmp, "n2data")))
+check(A.post_result(sN2, 1, True, "x") is True, "409 on a result counts as delivered")
+sBad = A.AgentStore(dict(cfgN, out_dir=os.path.join(tmp, "n3data"), site={"url": SITE.rstrip("/"), "key": "lvy_" + "0" * 32}))
+A.poll_once(cfgN, sBad, 0)
+check(sBad.site.paused(), "401 on the command poll pauses site requests")
+phttpd.shutdown()
+
+print("setup commands: read_setup / preview_setup / apply_setup through the panel")
+JOINPW = "JOIN-PW-123-secret-value"
+pstate = {"calls": [], "bad_token": 0, "modes_fail": False, "big": False, "live_fail": False, "live_refuse": None}
+DETAIL = {
+    "id": "comp1", "label": "Comp 1", "state": "inactive", "rev": "rev-abc", "scrims": False,
+    "script": "Modes/CompBasic-CupF.Script.txt", "mode": "Cup F", "kind": "cup",
+    "settings": {"S_PointsLimit": "100", "S_RoundName": "Round 1"},
+    "maps": [{"file": "Visa/Map 1.Map.Gbx", "name": "Map 1", "uid": "UID1", "exists": True},
+             {"file": "Visa/Map 2.Map.Gbx", "name": "Map 2", "uid": "UID2", "exists": False}],
+    "picks": ["Map 1"], "folder": "Visa",
+    "roster": [{"login": "loginA", "name": "Alice"}, {"login": "loginB", "name": "Bob"}],
+    "whitelist": True, "match_key": "MATCH-1",
+    "cfg": {"name": "Comp 1", "password": JOINPW, "password_spectator": JOINPW + "-spec", "max_players": "8",
+            "guestlist_filename": "guest.txt"},
+}
+MODES = {"modes": [{"label": "Cup F", "script": "Modes/CompBasic-CupF.Script.txt", "names": ["S_PointsLimit"],
+                    "overrides": {}, "desc": "cup"}],
+         "settings": {"S_PointsLimit": {"type": "integer", "default": "100", "help": "points limit"}}}
+FOLDER = {"maps": [{"file": "Visa/Map 1.Map.Gbx", "name": "Map 1", "uid": "UID1", "exists": True},
+                   {"file": "Visa/Map 3.Map.Gbx", "name": "Map 3", "uid": "UID3", "exists": True}], "folders": ["Visa", "AC"]}
+
+
+class PH2(http.server.BaseHTTPRequestHandler):
+    def send_json(self, code, out):
+        data = json.dumps(out).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def auth(self):
+        if self.headers.get("X-Panel-Token") != PTOKEN:
+            pstate["bad_token"] += 1
+            self.send_json(401, {"error": "token"})
+            return False
+        return True
+
+    def do_GET(self):
+        if not self.auth():
+            return
+        pstate["calls"].append(("GET", self.path, None))
+        if self.path == "/api/server/comp1":
+            return self.send_json(200, DETAIL)
+        if self.path == "/api/modes":
+            if pstate["modes_fail"]:
+                return self.send_json(500, {"error": "boom"})
+            if pstate["big"]:
+                return self.send_json(200, dict(MODES, settings={"S_X%d" % i: {"help": "h" * 100} for i in range(3000)}))
+            return self.send_json(200, MODES)
+        if self.path == "/api/folder/Visa":
+            return self.send_json(200, FOLDER)
+        if self.path == "/api/live/comp1":
+            if pstate["live_fail"]:
+                return self.send_json(500, {"error": "boom"})
+            return self.send_json(200, {"state": "inactive", "players": []})
+        self.send_json(404, {"error": "no such route"})
+
+    def do_POST(self):
+        raw = self.rfile.read(int(self.headers["Content-Length"]))
+        if not self.auth():
+            return
+        body = json.loads(raw)
+        pstate["calls"].append(("POST", self.path, body))
+        plan = body.get("plan") or {}
+        if self.path == "/api/preview/comp1":
+            if not plan.get("script"):
+                return self.send_json(400, {"error": "pick a mode"})
+            return self.send_json(200, {
+                "summary": ["SUMMARY-MARKER"], "warnings": ["only 1 map"], "rev": "rev-abc",
+                "files": {"comp1.txt": "<password>%s</password>" % JOINPW, "guest.txt": "loginA\n"},
+                "diffs": {"comp1.txt": "--- a\n+++ b\n-S_PointsLimit 80\n+S_PointsLimit 100\n", "guest.txt": ""}})
+        if self.path == "/api/live/comp1":
+            if pstate["live_refuse"]:
+                return self.send_json(400, {"error": pstate["live_refuse"]})
+            return self.send_json(200, {"ok": True, "done": "done:" + body["cmd"]})
+        if self.path == "/api/apply/comp1":
+            if body.get("rev") != "rev-abc":
+                return self.send_json(409, {"error": "the server's files changed since you opened this " + "x" * 400})
+            if body.get("action") not in ("", "start", "restart"):
+                return self.send_json(400, {"error": "action: save / start / restart"})
+            return self.send_json(200, {"ok": True, "written": ["comp1.txt", "guest.txt"], "backup": "20261201-120000",
+                                        "state": "active" if body["action"] else "inactive", "warnings": ["only 1 map"]})
+        self.send_json(404, {"error": "no such route"})
+
+    def log_message(self, *a):
+        pass
+
+
+p2httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), PH2)
+threading.Thread(target=p2httpd.serve_forever, daemon=True).start()
+P2URL = "http://127.0.0.1:%d" % p2httpd.server_address[1]
+pwS = {"panel_url": P2URL, "panel_token": PTOKEN, "server_id": "comp1"}
+cfgS = dict(cfgP, power=pwS, out_dir=os.path.join(tmp, "sdata"))
+cfgOff = dict(cfgS, power={"panel_url": "", "panel_token": "", "server_id": ""}, out_dir=os.path.join(tmp, "sdata2"))
+storeS = A.AgentStore(cfgS)
+
+
+def run1(cid, cmd, args, cfgX=None):
+    site["cmds"] = [{"id": cid, "cmd": cmd, "args": args, "by": "alice"}]
+    site["ignore_after"] = False
+    A.poll_once(cfgX or cfgS, storeS, cid - 1)
+    return dict(site["results"])[cid]
+
+
+# filesMode: only when power is configured AND the probe passed
+A.FILES.update(ok=False, next=0.0)
+check(A.capabilities(cfgS)["filesMode"] is False, "filesMode false before the probe")
+pstate["modes_fail"] = True
+A.files_probe_due(cfgS)
+check(A.FILES["ok"] is False and A.capabilities(cfgS)["filesMode"] is False and A.capabilities(cfgS)["start"] is True,
+      "probe fails (GET modes 500): filesMode false, start / stop / restart still true")
+n = len(pstate["calls"])
+pstate["modes_fail"] = False
+A.files_probe_due(cfgS)
+check(len(pstate["calls"]) == n and A.FILES["ok"] is False, "no re-probe within 5 minutes")
+check(A.FILES_REPROBE == 300, "re-probe interval is 5 minutes")
+A.FILES["next"] = time.time() - 1
+A.files_probe_due(cfgS)
+check(A.FILES["ok"] is True and A.capabilities(cfgS)["filesMode"] is True, "re-probe after the interval passes: filesMode true")
+n = len(pstate["calls"])
+A.files_probe_due(cfgS)
+check(len(pstate["calls"]) == n, "no probe once it passed")
+check(A.capabilities(cfgOff)["filesMode"] is False and A.capabilities(cfgOff) == A.CAPABILITIES,
+      "filesMode false when power is not configured, even with the probe flag set")
+A.FILES.update(ok=False, next=0.0)
+cfgDown = dict(cfgS, power=dict(pwS, panel_url="http://127.0.0.1:%d" % DEADPORT))
+A.files_probe_due(cfgDown)
+check(A.capabilities(cfgDown)["filesMode"] is False, "panel unreachable: filesMode false")
+A.FILES.update(ok=True, next=0.0)
+
+# read_setup
+site["errors"].clear()
+site["results"].clear()
+res = run1(101, "read_setup", {})
+d = res.get("data") or {}
+check(res["ok"] is True and set(d) == {"setup", "modes", "settings", "available"}, "read_setup ok, data keys %s" % sorted(d))
+check(set(d["setup"]) == {"rev", "script", "settings", "maps", "picks", "roster", "whitelist", "match_key"},
+      "setup holds exactly the whitelisted fields")
+check(d["setup"]["rev"] == "rev-abc" and d["setup"]["match_key"] == "MATCH-1" and d["setup"]["whitelist"] is True
+      and d["setup"]["picks"] == ["Map 1"] and d["setup"]["settings"] == DETAIL["settings"], "setup values copied")
+check(d["setup"]["maps"] == [{"file": "Visa/Map 1.Map.Gbx", "name": "Map 1"}, {"file": "Visa/Map 2.Map.Gbx", "name": "Map 2"}],
+      "maps reduced to file + name")
+check(d["setup"]["roster"] == DETAIL["roster"], "roster login + name")
+check(d["modes"] == MODES["modes"] and d["settings"] == MODES["settings"], "modes and settings are the two parts of /api/modes")
+check(d["available"] == [{"file": "Visa/Map 1.Map.Gbx", "name": "Map 1"}, {"file": "Visa/Map 3.Map.Gbx", "name": "Map 3"}],
+      "available = folder maps (file + name)")
+check([c[:2] for c in pstate["calls"][-3:]] == [("GET", "/api/server/comp1"), ("GET", "/api/modes"), ("GET", "/api/folder/Visa")],
+      "read_setup called detail, modes, folder in order")
+check(pstate["bad_token"] == 0, "panel token header on every setup call")
+check(not site["errors"], "site saw no errors: %s" % site["errors"])
+
+# preview_setup
+PLAN = {"script": "Modes/CompBasic-CupF.Script.txt", "settings": {"S_PointsLimit": "100"},
+        "maps": ["Visa/Map 1.Map.Gbx"], "picks": [], "roster": [{"login": "loginA", "name": "Alice"}],
+        "whitelist": True, "match_key": "MATCH-2"}
+PLAN_COPY = json.loads(json.dumps(PLAN))
+pstate["calls"].clear()
+res = run1(102, "preview_setup", {"plan": PLAN, "rev": "rev-abc"})
+check(res["ok"] is True and res["data"] == {"rev": "rev-abc", "warnings": ["only 1 map"],
+                                            "diffs": {"comp1.txt": "--- a\n+++ b\n-S_PointsLimit 80\n+S_PointsLimit 100\n", "guest.txt": ""}},
+      "preview_setup data = rev, warnings, diffs only")
+check(pstate["calls"] == [("POST", "/api/preview/comp1", {"plan": PLAN_COPY})], "plan passed to the panel unchanged")
+res = run1(103, "preview_setup", {"plan": dict(PLAN, script="")})
+check(res == {"ok": False, "message": "pick a mode"}, "panel 400 on preview -> ok false with its message")
+pstate["calls"].clear()
+res = run1(104, "preview_setup", {"plan": dict(PLAN, cfg={"password": "x"}), "rev": "rev-abc"})
+check(res["ok"] is False and "cfg" in res["message"] and not pstate["calls"], "plan with a cfg key refused locally, panel untouched")
+
+# apply_setup
+pstate["calls"].clear()
+res = run1(105, "apply_setup", {"plan": PLAN, "rev": "rev-abc", "action": "save"})
+check(res["ok"] is True and "data" not in res, "apply_setup ok, no data")
+check("comp1.txt, guest.txt" in res["message"] and "20261201-120000" in res["message"] and "inactive" in res["message"]
+      and "only 1 map" in res["message"], "message names written files, backup stamp, state, warnings: %s" % res["message"])
+check(pstate["calls"] == [("POST", "/api/apply/comp1", {"plan": PLAN_COPY, "rev": "rev-abc", "action": ""})],
+      "save -> action '' and the plan unchanged")
+pstate["calls"].clear()
+run1(106, "apply_setup", {"plan": PLAN, "rev": "rev-abc"})
+run1(107, "apply_setup", {"plan": PLAN, "rev": "rev-abc", "action": ""})
+run1(108, "apply_setup", {"plan": PLAN, "rev": "rev-abc", "action": "start"})
+res = run1(109, "apply_setup", {"plan": PLAN, "rev": "rev-abc", "action": "restart"})
+check([c[2]["action"] for c in pstate["calls"]] == ["", "", "start", "restart"], "no action / '' -> '', start, restart pass through")
+check(res["ok"] is True and "state active" in res["message"], "restart result message has the state")
+pstate["calls"].clear()
+res = run1(110, "apply_setup", {"plan": PLAN, "rev": "rev-abc", "action": "launch"})
+check(res["ok"] is False and not pstate["calls"], "unknown action refused locally")
+res = run1(111, "apply_setup", {"plan": dict(PLAN, cfg={}), "rev": "rev-abc", "action": "save"})
+check(res["ok"] is False and not pstate["calls"], "apply with a cfg key in the plan refused locally")
+res = run1(112, "apply_setup", {"plan": PLAN, "rev": "stale", "action": "save"})
+check(res["ok"] is False and res["message"].startswith("the server's files changed") and len(res["message"]) == 300,
+      "panel 409 -> ok false, its message (max 300 chars)")
+check("data" not in res, "refusal carries no data")
+pstate["calls"].clear()
+res = run1(9001, "apply_setup", {"plan": PLAN, "rev": "rev-abc", "action": "save",
+                                "passwords": {"password": "n3w-Join", "password_spectator": ""}})
+check(res["ok"] is True and pstate["calls"][-1][2]["plan"] ==
+      dict(PLAN_COPY, cfg={"password": "n3w-Join", "password_spectator": ""}),
+      "apply_setup with passwords puts them in the plan's cfg")
+check("passwords updated" in res["message"] and "n3w-Join" not in res["message"], "the result never names a password")
+pstate["calls"].clear()
+for n, bad in enumerate(({"name": "x"}, {"password": "has space"}, {"password": "x" * 41}, {}, "pw")):
+    res = run1(9002 + n, "apply_setup", {"plan": PLAN, "rev": "rev-abc", "action": "save", "passwords": bad})
+    check(res["ok"] is False and not pstate["calls"], "bad password change %d refused locally" % n)
+res = run1(9007, "preview_setup", {"plan": PLAN, "rev": "rev-abc", "passwords": {"password": "x"}})
+check("cfg" not in pstate["calls"][-1][2]["plan"], "a preview never carries passwords")
+
+# never anything secret to the site; oversize; not configured
+blob = json.dumps([site["results"], site["statuses"], site["attempts"]])
+check(JOINPW not in blob and "SUMMARY-MARKER" not in blob and PTOKEN not in blob and KEY not in blob,
+      "join password, preview summary / files and panel token never reached the site")
+check(not site["errors"], "site saw no errors: %s" % site["errors"])
+check(A.scrub({"a": {"Password": 1, "x": [{"my_token": 1, "ok": 2}]}, "secretKey": 3, "b": "password"})
+      == {"a": {"x": [{"ok": 2}]}, "b": "password"}, "scrub drops password / secret / token keys at any depth, case-insensitive")
+ok_, msg_, data_ = A.finish_data("m", {"settings": {"cfg_password": "p", "fine": 1}})
+check(ok_ and data_ == {"settings": {"fine": 1}}, "result data scrubbed before sending")
+pstate["big"] = True
+res = run1(113, "read_setup", {})
+check(res == {"ok": False, "message": "result too large"}, "result over 256 KB -> ok false 'result too large', nothing partial")
+pstate["big"] = False
+res = run1(114, "read_setup", {}, cfgOff)
+check(res == {"ok": False, "message": "not supported by this agent"}, "setup commands without a power block: not supported")
+check(json.load(open(os.path.join(tmp, "sdata", "agent-state.json")))["lastCommandId"] == 113, "last id persisted for setup commands")
+
+# no re-run: a repeated id does nothing
+pstate["calls"].clear()
+site["cmds"] = [{"id": 105, "cmd": "apply_setup", "args": {"plan": PLAN, "rev": "rev-abc", "action": "start"}, "by": "alice"}]
+site["ignore_after"] = True
+A.poll_once(cfgS, storeS, 113)
+check(not pstate["calls"], "an old / repeated setup command id is never run again")
+# the id is on disk before the panel is called
+seen = []
+orig_pj = A.panel_json
+
+
+def spy_pj(*a, **k):
+    seen.append(A.load_last_id(cfgS))
+    return orig_pj(*a, **k)
+
+
+A.panel_json = spy_pj
+site["cmds"] = [{"id": 200, "cmd": "read_setup", "args": {}, "by": "x"}]
+site["ignore_after"] = False
+A.poll_once(cfgS, storeS, 199)
+A.panel_json = orig_pj
+check(seen and all(x == 200 for x in seen), "setup command id saved before the panel is called")
+
+print("match controls (P1): live commands through the panel")
+check(not any("live" in st_ for st_ in site["statuses"]) and not any("live" in (st_.get("capabilities") or {}) and False for st_ in site["statuses"]),
+      "no status.live object sent")
+# capability live
+A.LIVE.update(ok=False, next=0.0)
+check(A.capabilities(cfgS)["live"] is False, "live false before the probe")
+pstate["live_fail"] = True
+A.live_probe_due(cfgS)
+check(A.LIVE["ok"] is False and A.capabilities(cfgS)["live"] is False and A.capabilities(cfgS)["start"] is True,
+      "probe fails (GET live 500): live false, start still true")
+pstate["live_fail"] = False
+n = len(pstate["calls"])
+A.live_probe_due(cfgS)
+check(len(pstate["calls"]) == n, "no re-probe within 5 minutes")
+A.LIVE["next"] = time.time() - 1
+A.live_probe_due(cfgS)
+check(A.LIVE["ok"] is True and A.capabilities(cfgS)["live"] is True, "re-probe passes (server off answers state inactive): live true")
+check(A.capabilities(cfgOff)["live"] is False, "live false when power is not configured, even with the flag set")
+A.LIVE.update(ok=False, next=0.0)
+A.live_probe_due(cfgDown)
+check(A.capabilities(cfgDown)["live"] is False, "panel unreachable: live false")
+A.LIVE.update(ok=True, next=0.0)
+
+def live_posts():
+    return [c[2] for c in pstate["calls"] if c[0] == "POST" and c[1] == "/api/live/comp1"]
+
+bodies = {"say": {"text": "GL HF"}, "pause": {}, "resume": {}, "endround": {}, "restartmap": {}, "nextmap": {},
+          "lobbystart": {}, "setnext": {"index": 3}}
+want = {"say": {"cmd": "say", "text": "GL HF"}, "setnext": {"cmd": "setnext", "index": 3}}
+cid = 300
+for cmd, args in bodies.items():
+    cid += 1
+    pstate["calls"].clear()
+    res = run1(cid, cmd, args)
+    check(res == {"ok": True, "message": "done:" + cmd} and live_posts() == [want.get(cmd, {"cmd": cmd})],
+          "%s -> POST live/comp1 %s, message = panel's done text" % (cmd, want.get(cmd, {"cmd": cmd})))
+check(all(c[1] != "/api/live/other" for c in pstate["calls"]), "only the configured server id is called")
+# bad args refused locally
+pstate["calls"].clear()
+check(run1(320, "setnext", {"index": -1})["ok"] is False and run1(321, "setnext", {})["ok"] is False
+      and run1(322, "say", {"text": "  "})["ok"] is False and not live_posts(), "setnext without a valid index / empty say refused, panel untouched")
+# end warm-up not supported in this phase
+pstate["calls"].clear()
+check(run1(323, "endwu", {}) == {"ok": False, "message": "not supported by this agent"} and not live_posts(), "endwu: not supported")
+# age skip
+pstate["calls"].clear()
+site["cmds"] = [{"id": 330, "cmd": "pause", "args": {}, "by": "alice", "ageMs": 20001}]
+site["ignore_after"] = False
+A.poll_once(cfgS, storeS, 329)
+check(dict(site["results"])[330] == {"ok": False, "message": "too old, not run"} and not pstate["calls"], "ageMs > 20000: not run, panel untouched")
+check(A.load_last_id(cfgS) == 330, "skipped command id still saved")
+site["cmds"] = [{"id": 330, "cmd": "pause", "args": {}, "by": "alice", "ageMs": 1}]
+A.poll_once(cfgS, storeS, 330)
+check(not pstate["calls"], "the skipped id is never run later")
+site["cmds"] = [{"id": 331, "cmd": "pause", "args": {}, "by": "alice", "ageMs": 20000}]
+A.poll_once(cfgS, storeS, 330)
+check(dict(site["results"])[331]["ok"] is True, "ageMs = 20000 still runs")
+# scrims
+DETAIL["scrims"] = True
+pstate["calls"].clear()
+res = run1(340, "say", {"text": "hi"})
+check(res == {"ok": False, "message": "this server is run by the scrim bot right now"} and not live_posts(), "scrims: refused, live not called")
+DETAIL["scrims"] = False
+# panel refusal
+pstate["live_refuse"] = "the server isn't running " + "x" * 400
+res = run1(341, "pause", {})
+check(res["ok"] is False and res["message"].startswith("the server isn't running") and len(res["message"]) == 300,
+      "panel refusal -> ok false, its text (max 300)")
+pstate["live_refuse"] = None
+# id saved first, no re-run
+seen = []
+orig_pj = A.panel_json
+def spy_live(*a, **k):
+    seen.append(A.load_last_id(cfgS))
+    return orig_pj(*a, **k)
+A.panel_json = spy_live
+site["cmds"] = [{"id": 350, "cmd": "resume", "args": {}, "by": "x", "ageMs": 5}]
+A.poll_once(cfgS, storeS, 349)
+A.panel_json = orig_pj
+check(seen and all(x == 350 for x in seen), "live command id saved before the panel is called")
+pstate["calls"].clear()
+site["cmds"] = [{"id": 350, "cmd": "resume", "args": {}, "by": "x"}]
+site["ignore_after"] = True
+A.poll_once(cfgS, storeS, 350)
+check(not pstate["calls"], "a repeated live command id is never run again")
+# not configured
+check(run1(360, "pause", {}, cfgOff) == {"ok": False, "message": "not supported by this agent"}, "live without a power block: not supported")
+# panel forwarding of player actions (kick / spec / unspec / ban / points)
+pstate["calls"].clear()
+pl_login = "AL14-PFxSfa7VrRhin6AMg"
+check(run1(361, "spec", {"login": pl_login}) == {"ok": True, "message": "done:spec"}
+      and run1(362, "points", {"login": pl_login, "points": 90}) == {"ok": True, "message": "done:points"}
+      and run1(363, "kick", {"login": pl_login, "text": "afk"}) == {"ok": True, "message": "done:kick"}
+      and {"cmd": "points", "login": pl_login, "points": 90} in live_posts()
+      and {"cmd": "kick", "login": pl_login, "text": "afk"} in live_posts(),
+      "panel mode forwards player controls (spec, points, kick) to POST live/comp1")
+pstate["calls"].clear()
+check(run1(364, "kick", {"login": "bad"})["ok"] is False and not live_posts(), "invalid player login refused locally before panel")
+check(not site["errors"], "site saw no errors: %s" % site["errors"])
+check(not any("live" in st_ for st_ in site["statuses"]), "still no status.live object")
+check(PTOKEN not in json.dumps([site["results"], site["statuses"]]), "panel token never reached the site")
+
+# Audit hardening checks: fit_status drops maps > 64 KB, remember refused, serverId change resets cursor
+big_status = {"online": True, "players": [], "maps": ["x" * 200] * 400}
+trimmed = A.fit_status(big_status)
+check("maps" not in trimmed and trimmed["online"] is True, "fit_status drops maps when over 64 KB")
+ok_rem, msg_rem, _ = A.run_files_command(cfgS, "preview_setup", {"plan": {"remember": True}})
+check(not ok_rem and "remember" in msg_rem, "plan with remember refused locally")
+A.save_last_id(cfgS, 42, "srv_old")
+check(A.load_state(cfgS) == {"lastCommandId": 42, "serverId": "srv_old"}, "state persists serverId and lastCommandId")
+site["commands"] = [{"id": 1, "cmd": "pause", "args": {}, "by": "alice", "ageMs": 500}]
+orig_do_get = httpd.RequestHandlerClass.do_GET
+def _get_with_new_sid(self):
+    if self.path.startswith("/api/agent/commands"):
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(json.dumps({"serverId": "srv_new", "commands": [], "pollHint": 10000}).encode("utf-8"))
+        return
+    return orig_do_get(self)
+httpd.RequestHandlerClass.do_GET = _get_with_new_sid
+try:
+    new_last, _ = A.poll_once(cfgS, storeS, 42)
+    check(new_last == 0 and A.load_state(cfgS) == {"lastCommandId": 0, "serverId": "srv_new"},
+          "serverId change resets lastCommandId to 0")
+finally:
+    httpd.RequestHandlerClass.do_GET = orig_do_get
+
+p2httpd.shutdown()
+
+print("standalone XML-RPC live controls, startmatch, and apply_preset (no panel)")
+rpc_log = []
+rpc_settings = {"S_PointsLimit": 100, "S_EventName": "Old", "S_RoundName": "Old", "S_Roster": "", "S_Lobby": True}
+xgsock = socket.socket()
+xgsock.bind(("127.0.0.1", 0))
+xgsock.listen(8)
+XGPORT = xgsock.getsockname()[1]
+
+
+def serve_rpc(c):
+    c.sendall(struct.pack("<I", 11) + b"GBXRemote 2")
+
+    def rd(n):
+        b = b""
+        while len(b) < n:
+            ch = c.recv(n - len(b))
+            if not ch:
+                raise EOFError
+            b += ch
+        return b
+    try:
+        while True:
+            size, handle = struct.unpack("<II", rd(8))
+            params, method = xmlrpclib.loads(rd(size))
+            rpc_log.append((method, params))
+            ans = rpc_settings if method == "GetModeScriptSettings" else \
+                rpc_guests if method == "GetGuestList" else True
+            resp = xmlrpclib.dumps((ans,), methodresponse=True).encode()
+            c.sendall(struct.pack("<II", len(resp), handle) + resp)
+    except (EOFError, OSError):
+        pass
+
+
+rpc_guests = [{"Login": "STAFFstaffSTAFFstaff01"}, {"Login": "OLDplayerOLDplayer0001"}]
+
+
+def accept_rpc():
+    while True:
+        try:
+            c, _ = xgsock.accept()
+            threading.Thread(target=serve_rpc, args=(c,), daemon=True).start()
+        except OSError:
+            break
+
+
+threading.Thread(target=accept_rpc, daemon=True).start()
+cfgSolo = {
+    "server": {"host": "127.0.0.1", "port": XGPORT, "login": "SuperAdmin", "password": "pw"},
+    "name": "solo-srv", "out_dir": os.path.join(tmp, "solodata"), "utc_offset_hours": 0.0,
+    "reconnect_seconds": 1.0, "prefix": ("TMID.", "LVY."), "live_controls": True,
+    "site": {"url": SITE.rstrip("/"), "key": KEY},
+    "power": {"panel_url": "", "panel_token": "", "server_id": ""},
+    "upload": {"url": "", "token": "", "match_key": "", "match_key_file": "", "status": False, "status_seconds": 5},
+}
+check(A.capabilities(cfgSolo)["live"] is True and A.capabilities(cfgSolo)["start"] is False
+      and A.capabilities(cfgSolo)["filesMode"] is False,
+      "standalone live_controls: live true without panel, start/filesMode false")
+
+rpc_log.clear()
+ok_say, msg_say = A.run_live_command(cfgSolo, "say", {"text": "Hello $lworld"}, 100)
+check(ok_say and any(m == "ChatSendServerMessage" and "$l" not in p[0] for m, p in rpc_log),
+      "standalone say sends ChatSendServerMessage without $l")
+
+rpc_log.clear()
+ok_pause, _ = A.run_live_command(cfgSolo, "pause", {}, 100)
+ok_next, _ = A.run_live_command(cfgSolo, "setnext", {"index": 2}, 100)
+check(ok_pause and ok_next and ("TriggerModeScriptEventArray", ("Maniaplanet.Pause.SetActive", ["true"])) in rpc_log
+      and ("SetNextMapIndex", (2,)) in rpc_log,
+      "standalone pause and setnext run over XML-RPC")
+
+rpc_log.clear()
+ok_pre, msg_pre = A.run_live_command(cfgSolo, "apply_preset", {
+    "name": "Finalist", "settings": {"S_PointsLimit": "140", "S_Lobby": "0", "S_UnknownSetting": "1"}
+}, 100)
+set_calls = [p[0] for m, p in rpc_log if m == "SetModeScriptSettings"]
+check(ok_pre and set_calls == [{"S_PointsLimit": 140, "S_Lobby": False}] and "1 skipped" in msg_pre,
+      "standalone apply_preset coerces types and skips unsupported settings")
+
+rpc_settings["S_Roster"] = "OLDplayerOLDplayer0001:Old"
+rpc_log.clear()
+match_args = {
+    "matchKey": "ac26-qf1", "event": "Asia Cup", "round": "QF 1",
+    "roster": [{"login": "AL14-PFxSfa7VrRhin6AMg", "name": "Alice"}], "whitelist": True,
+}
+ok_sm, msg_sm = A.run_live_command(cfgSolo, "startmatch", match_args, 100)
+solo_store = A.AgentStore(cfgSolo)
+sm_set = [p[0] for m, p in rpc_log if m == "SetModeScriptSettings"]
+check(ok_sm and solo_store.match_key() == "ac26-qf1"
+      and sm_set == [{"S_EventName": "Asia Cup", "S_RoundName": "QF 1", "S_Roster": "AL14-PFxSfa7VrRhin6AMg:Alice"}]
+      and ("AddGuest", ("AL14-PFxSfa7VrRhin6AMg",)) in rpc_log,
+      "standalone startmatch writes match_key.txt, sets mode settings, and updates guest list")
+check([p for m, p in rpc_log if m == "RemoveGuest"] == [("OLDplayerOLDplayer0001",)]
+      and not any(m == "CleanGuestList" for m, _ in rpc_log),
+      "startmatch removes last match's players only: staff stay on the guest list")
+
+rpc_log.clear()
+fixed = dict(cfgSolo, upload=dict(cfgSolo["upload"], match_key="fixed-id"))
+ok_fx, msg_fx = A.run_live_command(fixed, "startmatch", dict(match_args, matchKey="ac26-qf2"), 100)
+check(not ok_fx and "upload.match_key" in msg_fx and not rpc_log and solo_store.match_key() == "ac26-qf1",
+      "startmatch refuses when the match ID is fixed in the config")
+
+real_panel_json = A.panel_json
+cfgPanel = dict(cfgSolo, power={"panel_url": "http://127.0.0.1:1", "panel_token": "t", "server_id": "comp1"})
+panel_key = ["some-other-id"]
+A.panel_json = lambda *a, **k: (True, {"match_key": panel_key[0], "scrims": ""})
+rpc_log.clear()
+ok_wr, msg_wr = A.run_live_command(cfgPanel, "startmatch", dict(match_args, matchKey="ac26-qf2"), 100)
+check(not ok_wr and "match_key_file" in msg_wr and solo_store.match_key() == "ac26-qf1"
+      and not any(m in ("SetModeScriptSettings", "AddGuest", "RemoveGuest") for m, _ in rpc_log),
+      "startmatch with a panel that reads another file: nothing changes")
+panel_key[0] = "ac26-qf2"
+ok_pn, msg_pn = A.run_live_command(cfgPanel, "startmatch", dict(match_args, matchKey="ac26-qf2"), 100)
+check(ok_pn and solo_store.match_key() == "ac26-qf2", "startmatch succeeds when the panel reads the new ID")
+A.panel_json = real_panel_json
+
+off_sock = socket.socket()
+off_sock.bind(("127.0.0.1", 0))
+off_port = off_sock.getsockname()[1]
+off_sock.close()
+off = dict(cfgSolo, server=dict(cfgSolo["server"], port=off_port))
+ok_off, msg_off = A.run_live_command(off, "startmatch", dict(match_args, matchKey="ac26-qf3"), 100)
+check(not ok_off and solo_store.match_key() == "ac26-qf2", "startmatch with the game off leaves the match ID alone")
+
+# Pass 3 audit hardening: strict setting coercion (M14), link code stripping (L14), matchKey: None clearing (M13),
+# whitelist: False guest cleanup (H7).
+for bad_pair in ((True, "maybe"), (10, True), (10, 2**32), (1.5, "nan"), (1.5, "inf"), ("x", None), ("x", "a\x7fb")):
+    threw = False
+    try:
+        A._coerce_setting_value(bad_pair[0], bad_pair[1])
+    except ValueError:
+        threw = True
+    check(threw, "_coerce_setting_value rejects %r for %r" % (bad_pair[1], type(bad_pair[0]).__name__))
+check(A._coerce_setting_value(True, "off") is False and A._coerce_setting_value(10, "42") == 42,
+      "_coerce_setting_value accepts valid values")
+check(A._strip_link_codes("hi $l[https://evil.test]click$l $$l ok") == "hi click $$l ok",
+      "_strip_link_codes strips link targets and preserves literal $$")
+
+rpc_log.clear()
+rpc_settings["S_Roster"] = "OLDplayerOLDplayer0001:Old"
+ok_wl_off, _ = A.run_live_command(cfgSolo, "startmatch", {
+    "matchKey": "ac26-open", "event": "Asia Cup", "round": "Open", "roster": [], "whitelist": False,
+}, 100)
+check(ok_wl_off and [p for m, p in rpc_log if m == "RemoveGuest"] == [("OLDplayerOLDplayer0001",)]
+      and not any(m == "AddGuest" for m, _ in rpc_log),
+      "startmatch whitelist=False removes previous match players while keeping staff")
+
+class _FakeGbx:
+    def call(self, method, *args):
+        return [] if method in ("GetPlayerList", "GetMapList") else {}
+
+
+st_cleared = A.site_status(_FakeGbx(), A.capabilities(cfgSolo), match_key=None)
+check("matchKey" in st_cleared and st_cleared["matchKey"] is None, "site_status sends matchKey: None to clear stale key")
+
+xgsock.close()
+
+httpd.shutdown()
+L.release_lock(lock)
+print("all %d checks passed" % ok)

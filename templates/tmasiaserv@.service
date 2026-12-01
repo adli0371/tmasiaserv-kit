@@ -1,0 +1,21 @@
+[Unit]
+Description=TMAsiaServ Agent for Trackmania (%i)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=tmasiaserv
+Group=tmasiaserv
+UMask=0077
+WorkingDirectory=/opt/tmasiaserv-kit/agent
+ExecStart=/usr/bin/python3 /opt/tmasiaserv-kit/agent/tmasiaserv_agent.py /opt/tmasiaserv-kit/agent/%i.json
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/tmasiaserv-kit/agent
+
+[Install]
+WantedBy=multi-user.target

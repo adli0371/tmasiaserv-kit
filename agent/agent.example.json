@@ -1,0 +1,18 @@
+{
+  "server": {
+    "host": "127.0.0.1",
+    "port": 5000,
+    "login": "SuperAdmin",
+    "password": "CHANGE-ME"
+  },
+  "name": "my-server",
+  "out_dir": "./tmasiaserv-data",
+  "utc_offset_hours": 0,
+  "reconnect_seconds": 5,
+  "prefix": ["TMID.", "LVY.", "TMASIASERV."],
+  "live_controls": true,
+  "site": {
+    "url": "https://<YOUR_SITE_ADDRESS>",
+    "key": "<FROM_THE_SITE>"
+  }
+}

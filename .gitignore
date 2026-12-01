@@ -1,0 +1,11 @@
+agent/agent.json
+agent/*.json
+!agent/agent.example.json
+agent/*-data/
+agent/*.lock
+tmasiaserv-data/
+*-data/
+dist/
+__pycache__/
+*.pyc
+.DS_Store
