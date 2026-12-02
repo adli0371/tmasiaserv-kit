@@ -15,6 +15,7 @@ Standalone Python agent, round listener, and updater kit for connecting any **Tr
 | --- | --- |
 | `agent/tmasiaserv_agent.py` | Main agent: live status, chat, round uploads, and remote match/player controls |
 | `agent/tmasiaserv_listener.py` | Core GBXRemote 2 XML-RPC listener and local JSONL/CSV recorder |
+| `agent/tmasiaserv_chat.py` | Optional in-game chat commands for your admins (off by default) |
 | `agent/agent.example.json` | Sample config template (download a pre-filled one from the site) |
 | `modes/` | Optional competition `.Script.txt` game modes (see `modes/README.md`) |
 | `scripts/update.sh` / `scripts/update.ps1` | Verified 1-command updaters (never touch `agent.json` or data folders) |
@@ -80,6 +81,29 @@ sudo journalctl -u tmasiaserv@agent -f
 ```
 
 *(Running multiple Trackmania servers on one Linux box? Name configs `agent/server1.json`, `agent/server2.json` with separate `out_dir` paths, and enable `tmasiaserv@server1`, `tmasiaserv@server2`.)*
+
+---
+
+## In-game chat commands (optional)
+
+Let your admins run the match from the game chat. Add two lines to `agent/agent.json` (mind the commas) and restart the agent:
+
+```json
+"chat_commands": true,
+"chat_admins": ["trackmania-login-or-account-id", "another-admin"]
+```
+
+| Who | Commands |
+| --- | --- |
+| Admins | `/skip` `/res` `/pause` `/resume` `/endround` `/startmatch` `/endwu` `/start HH:MM` (or `off`) `/spec name` `/unspec name` `/kick name [reason]` `/points name n` `/say text` `/players` `/key` |
+| Everyone | `/help`, `/report text` (goes to the admins on the server and to the site's chat feed), `/rec` (best times on this map) |
+
+- Every action is announced in chat with who did it. A name that matches two players does nothing and lists them.
+- Admins are identified by the login the game server reports, so a name can't be faked. An empty `chat_admins` means every admin command answers "admins only".
+- Chat lines starting with `/` are never sent to the site, except the text of a `/report`.
+- At most 5 commands per player every 10 seconds. `chat_tag` (default `TMAsia`) is the name shown in chat.
+- Do not turn this on while another controller already answers the same commands on the same server: every command would run twice.
+- The site shows an **In-game commands** badge once the agent reports it.
 
 ---
 

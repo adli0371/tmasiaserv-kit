@@ -28,6 +28,7 @@ import urllib.request
 import xmlrpc.client as xmlrpclib
 from xml.parsers.expat import ExpatError
 
+import tmasiaserv_chat as LC
 import tmasiaserv_listener as L
 
 _UNSET = object()
@@ -38,7 +39,7 @@ _LINK_CODE_RE = re.compile(r"\$[lLhHpP](?:\[[^\]]*\])?")
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 AGENT_VERSION = "1"            # protocol version header the site expects
-AGENT_ID = "tmasiaserv/5.1"
+AGENT_ID = "tmasiaserv/5.2"
 EVENTS_INTERVAL = 2.5            # chat / record batches (the site allows 30 events requests a minute)
 STATUS_HEARTBEAT = 60
 STATUS_SECONDS = 5
@@ -48,7 +49,7 @@ MAX_EVENTS_BYTES = 240 * 1024    # site limit is 256 KB; headroom for the envelo
 MAX_CHAT = 200
 MAX_RECORDS = 100
 SITE_RECORD_FILES = ("rounds.jsonl", "matches.jsonl", "duo.jsonl")
-CAPABILITIES = {"applyMode": False, "filesMode": False, "joinSettings": False, "live": False, "liveSetup": False,
+CAPABILITIES = {"applyMode": False, "chatCommands": False, "filesMode": False, "joinSettings": False, "live": False, "liveSetup": False,
                 "restart": False, "start": False, "stop": False}
 POWER_CMDS = ("start", "stop", "restart")
 POLL_DEFAULT_MS, POLL_MIN_MS, POLL_MAX_MS = 15000, 1000, 60000
@@ -107,6 +108,11 @@ def load_agent_config(path):
     cfg["power"] = {k: str(pw[k] or "").strip() for k in ("panel_url", "panel_token", "server_id")}
     cfg["power"]["panel_url"] = cfg["power"]["panel_url"].rstrip("/")
     cfg["live_controls"] = bool(raw.get("live_controls", False))
+    # In-game chat commands (tmasiaserv_chat.py): off unless asked for. Not next to another controller.
+    cfg["chat_commands"] = raw.get("chat_commands") is True
+    admins = raw.get("chat_admins")
+    cfg["chat_admins"] = [str(x).strip() for x in admins if str(x).strip()] if isinstance(admins, list) else []
+    cfg["chat_tag"] = str(raw.get("chat_tag") or "TMAsia").strip()[:20]
     return cfg
 
 
@@ -137,6 +143,7 @@ def capabilities(cfg):
     elif cfg.get("live_controls"):
         caps["live"] = True
         caps["liveSetup"] = True
+    caps["chatCommands"] = bool(cfg.get("chat_commands"))
     return caps
 
 
@@ -1444,10 +1451,37 @@ def command_loop(cfg, store):
 
 # ---------------------------------------------------------------- chat (callback connection)
 
+def make_chat_commands(cfg, store):
+    """The in-game chat commands, if agent.json turns them on. They use the same live actions as the site's buttons."""
+    if not cfg.get("chat_commands"):
+        return None
+    pw = cfg.get("power") or {}
+
+    def live(cmd, args):
+        if power_ready(pw):
+            return run_live_command(cfg, cmd, args, 0)          # the panel path, scrim-bot guard included
+        return run_xmlrpc_live_command(cfg, cmd, args)
+
+    def guard():
+        if power_ready(pw):
+            ok, d = panel_json(pw, "GET", "server/" + urllib.parse.quote(pw["server_id"], safe=""))
+            if ok and d.get("scrims"):
+                return "this server is run by the scrim bot right now"
+        return ""
+
+    rpc = lambda calls: _rpc_call_batch(cfg, calls)             # noqa: E731
+    report = lambda login, name, text: store.chat(login, name, text, "report")   # noqa: E731
+    rounds = os.path.join(cfg["out_dir"], "rounds.jsonl")
+    log("in-game chat commands: on, %d admin(s)" % len({LC.to_login(a) for a in cfg.get("chat_admins") or []}))
+    return LC.ChatCommands(cfg.get("chat_admins") or [], cfg.get("chat_tag"), live, rpc, strip, store.match_key,
+                           rounds, report, guard, log)
+
+
 class ChatTap:
-    def __init__(self, store, gbx):
+    def __init__(self, store, gbx, commands=None):
         self.store = store
         self.gbx = gbx
+        self.commands = commands
         self.names = {}
         try:
             for p in gbx.call("GetPlayerList", 200, 0, 1) or []:
@@ -1479,6 +1513,8 @@ class ChatTap:
                 if uid == 0 or not login or not text.strip():
                     return                                  # ignore the server's own system messages
                 if text.lstrip().startswith("/"):
+                    if self.commands is not None:
+                        self.commands.on_chat(login, text)  # runs it (or ignores it); never sent to the site
                     return                                  # server commands can carry secrets: never sent
                 self.store.chat(login, self.name(login), text, "chat")
             elif method == "ManiaPlanet.PlayerConnect" and params:
@@ -1497,12 +1533,13 @@ class ChatTap:
 
 def run(cfg, store):
     delay = cfg["reconnect_seconds"]
+    commands = make_chat_commands(cfg, store)
     while True:
         gbx = None
         try:
             gbx = L.GbxRemote(cfg["server"]["host"], cfg["server"]["port"])
             L.handshake(gbx, cfg)
-            tap = ChatTap(store, gbx)
+            tap = ChatTap(store, gbx, commands)
             log("connected to %s:%s" % (cfg["server"]["host"], cfg["server"]["port"]))
             delay = cfg["reconnect_seconds"]
             for data in gbx.frames():
@@ -1533,6 +1570,7 @@ def check(cfg):
     caps = capabilities(cfg)
     print("setup commands (filesMode):", "on" if caps["filesMode"] else "off")
     print("match controls (live):", "on" if caps["live"] else "off")
+    print("in-game chat commands:", "on" if caps["chatCommands"] else "off")
     gbx = None
     try:
         gbx = L.GbxRemote(cfg["server"]["host"], cfg["server"]["port"])

@@ -11,6 +11,8 @@
   "reconnect_seconds": 5,
   "prefix": ["TMID.", "LVY.", "TMASIASERV."],
   "live_controls": true,
+  "chat_commands": false,
+  "chat_admins": [],
   "site": {
     "url": "https://<YOUR_SITE_ADDRESS>",
     "key": "<FROM_THE_SITE>"

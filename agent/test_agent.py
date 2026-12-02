@@ -123,7 +123,7 @@ KEY = "lvy_" + "a1b2c3d4" * 4
 STATUS_KEYS = {"online", "mode", "script", "map", "mapUid", "mapIndex", "players", "passwordSet", "locked",
                "specPasswordSet", "capabilities", "maps", "serverName", "matchKey", "agentVersion", "at"}
 PLAYER_KEYS = {"login", "name", "spectator", "points"}
-CAP_KEYS = {"applyMode", "filesMode", "live", "liveSetup", "joinSettings", "restart", "start", "stop"}
+CAP_KEYS = {"applyMode", "chatCommands", "filesMode", "live", "liveSetup", "joinSettings", "restart", "start", "stop"}
 CHAT_KEYS = {"at", "login", "name", "text", "kind"}
 ISO = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)$")
 site = {"statuses": [], "attempts": [], "stored": [], "chat": [], "errors": [], "n_events": 0, "mode": "normal",
@@ -396,8 +396,9 @@ raw_p = dict(cfg_raw, out_dir=os.path.join(tmp, "pdata"), power=pw_ok,
 json.dump(raw_p, open(os.path.join(tmp, "p.json"), "w"))
 cfgP = A.load_agent_config(os.path.join(tmp, "p.json"))
 check(cfgP["power"] == {"panel_url": PURL, "panel_token": PTOKEN, "server_id": "comp1"}, "power block loaded")
-check(A.capabilities(cfgP) == {"applyMode": False, "filesMode": False, "live": False, "liveSetup": False,
-                               "joinSettings": False, "restart": True, "start": True, "stop": True},
+check(A.capabilities(cfgP) == {"applyMode": False, "chatCommands": False, "filesMode": False, "live": False,
+                               "liveSetup": False, "joinSettings": False, "restart": True, "start": True,
+                               "stop": True},
       "capabilities start / stop / restart true when power is configured")
 check(A.capabilities(cfg)["start"] is False and cfg["power"]["panel_url"] == "", "capabilities false without a power block")
 for bad_pw, why in ((dict(pw_ok, panel_token=""), "no token"), (dict(pw_ok, server_id=""), "no server_id"),
@@ -1087,6 +1088,57 @@ check(ok_aml and "mode switched" in msg_aml and "1 skipped" in msg_aml
       "standalone apply_mode switches mode script, coerces supported settings, and sets matchKey")
 
 xgsock.close()
+
+print("in-game chat commands")
+raw_chat = {"server": cfg_raw["server"], "name": "chatsrv", "out_dir": out, "site": {"url": SITE, "key": KEY},
+            "chat_commands": True, "chat_admins": ["ADMINlogin", " ", 7], "chat_tag": "Tag"}
+json.dump(raw_chat, open(os.path.join(tmp, "chat.json"), "w"))
+cfgChat = A.load_agent_config(os.path.join(tmp, "chat.json"))
+check(cfgChat["chat_commands"] is True and cfgChat["chat_admins"] == ["ADMINlogin", "7"] and cfgChat["chat_tag"] == "Tag",
+      "chat settings read from agent.json")
+check(cfg["chat_commands"] is False and cfg["chat_admins"] == [] and A.capabilities(cfg)["chatCommands"] is False,
+      "off by default, and not reported")
+check(A.capabilities(cfgChat)["chatCommands"] is True, "chatCommands reported when switched on")
+json.dump(dict(raw_chat, chat_commands="yes"), open(os.path.join(tmp, "chat2.json"), "w"))
+check(A.load_agent_config(os.path.join(tmp, "chat2.json"))["chat_commands"] is False, "only a real true switches it on")
+check(A.make_chat_commands(cfg, None) is None, "no commands object when off")
+
+
+class FakeCommands:
+    def __init__(self):
+        self.lines = []
+
+    def on_chat(self, login, text):
+        self.lines.append((login, text))
+
+
+fake = FakeCommands()
+site_chat = []
+
+
+class FakeStore:
+    def chat(self, login, name, text, kind):
+        site_chat.append((login, text, kind))
+
+
+def chat_frame(login, text, uid=5):
+    return xmlrpclib.dumps((uid, login, text, False), "ManiaPlanet.PlayerChat").encode()
+
+
+tap = A.ChatTap(FakeStore(), type("G", (), {"call": lambda *a, **k: []})(), fake)
+tap.names["ADMINlogin"] = "Admin"
+tap.handle(chat_frame("ADMINlogin", "/skip"))
+tap.handle(chat_frame("ADMINlogin", "  /kick bob secret-reason"))
+tap.handle(chat_frame("ADMINlogin", "gg"))
+tap.handle(chat_frame("", "/skip", 0))
+check(fake.lines == [("ADMINlogin", "/skip"), ("ADMINlogin", "  /kick bob secret-reason")],
+      "a chat line starting with / goes to the commands, a plain one and the server's own do not")
+check(site_chat == [("ADMINlogin", "gg", "chat")], "no / line ever reaches the site's chat feed")
+site_chat.clear()
+off_tap = A.ChatTap(FakeStore(), type("G", (), {"call": lambda *a, **k: []})())
+off_tap.names["ADMINlogin"] = "Admin"
+off_tap.handle(chat_frame("ADMINlogin", "/skip"))
+check(site_chat == [], "with the commands off a / line is still dropped, as before")
 
 httpd.shutdown()
 L.release_lock(lock)

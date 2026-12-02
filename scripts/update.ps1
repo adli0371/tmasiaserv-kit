@@ -85,6 +85,7 @@ try {
 
   Install-Atomic (Join-Path $Src "agent\tmasiaserv_agent.py") (Join-Path $KitDir "agent\tmasiaserv_agent.py")
   Install-Atomic (Join-Path $Src "agent\tmasiaserv_listener.py") (Join-Path $KitDir "agent\tmasiaserv_listener.py")
+  Install-Atomic (Join-Path $Src "agent\tmasiaserv_chat.py") (Join-Path $KitDir "agent\tmasiaserv_chat.py")
   if (Test-Path (Join-Path $Src "agent\agent.example.json")) {
     Install-Atomic (Join-Path $Src "agent\agent.example.json") (Join-Path $KitDir "agent\agent.example.json")
   }
