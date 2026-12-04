@@ -1,4 +1,4 @@
-"""Offline test of lvy_agent.py v4: fake GBXRemote server + fake TMAsia site.
+"""Offline test of tmasiaserv_agent.py: fake GBXRemote server + fake TMAsia site.
 
     python test_agent.py
 """
@@ -1139,6 +1139,93 @@ off_tap = A.ChatTap(FakeStore(), type("G", (), {"call": lambda *a, **k: []})())
 off_tap.names["ADMINlogin"] = "Admin"
 off_tap.handle(chat_frame("ADMINlogin", "/skip"))
 check(site_chat == [], "with the commands off a / line is still dropped, as before")
+
+print("direct systemd service power (no local panel)")
+svc_cfg = {"power": {}, "service": {"unit": "trackmania-comp@SGRPG", "sudo": True}, "live_controls": True}
+scaps = A.capabilities(svc_cfg)
+check(scaps["start"] and scaps["stop"] and scaps["restart"] and scaps["live"] and not scaps["filesMode"],
+      "service + live_controls advertises start/stop/restart + live without panel")
+check(not A.service_ready({"unit": "-bad"}) and not A.service_ready({"unit": "a;rm -rf /"}),
+      "bad service unit names rejected")
+ran = []
+orig_run = A.subprocess.run
+try:
+    def fake_run(argv, **kw):
+        ran.append(argv)
+        return type("P", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+    A.subprocess.run = fake_run
+    ok_s, msg_s = A.run_command(svc_cfg, "restart")
+    check(ok_s and msg_s == "restart sent" and ran == [["sudo", "-n", "/usr/bin/systemctl", "restart", "trackmania-comp@SGRPG"]],
+          "direct service power calls sudo -n /usr/bin/systemctl <action> <unit>")
+    ran.clear()
+    ok_ns, _ = A.run_command({"power": {}, "service": {"unit": "tm@s1", "sudo": False}}, "start")
+    check(ok_ns and ran == [["/usr/bin/systemctl", "start", "tm@s1"]], "sudo: false omits sudo")
+    A.subprocess.run = lambda argv, **kw: type("P", (), {"returncode": 1, "stdout": "", "stderr": "sudo: a password is required"})()
+    ok_f, msg_f = A.run_command(svc_cfg, "stop")
+    check((not ok_f) and "password is required" in msg_f, "systemctl error returned as command failure")
+finally:
+    A.subprocess.run = orig_run
+
+print("direct filesMode (Phase B, no local panel)")
+froot = tempfile.mkdtemp(prefix="lvy-files-test-")
+os.makedirs(os.path.join(froot, "Maps", "MatchSettings"), exist_ok=True)
+os.makedirs(os.path.join(froot, "Maps", "SGRPG"), exist_ok=True)
+os.makedirs(os.path.join(froot, "Config"), exist_ok=True)
+open(os.path.join(froot, "Maps", "SGRPG", "Alpha.Map.Gbx"), "wb").write(b"GBX")
+open(os.path.join(froot, "Maps", "SGRPG", "Beta.Map.Gbx"), "wb").write(b"GBX")
+open(os.path.join(froot, "Maps", "MatchSettings", "SGRPG.txt"), "w", encoding="utf-8").write(
+    '<?xml version="1.0" encoding="utf-8" ?>\n<playlist><gameinfos><game_mode>0</game_mode>'
+    '<script_name>Modes/CompBasic-RPG.Script.txt</script_name></gameinfos>'
+    '<mode_script_settings><setting name="S_TimeLimit" type="integer" value="0"/></mode_script_settings>'
+    '<startindex>0</startindex><map><file>SGRPG/Alpha.Map.Gbx</file></map></playlist>\n')
+open(os.path.join(froot, "Config", "SGRPG_cfg.txt"), "w", encoding="utf-8").write(
+    '<?xml version="1.0" encoding="utf-8" ?>\n<dedicated><authorization_levels><level><name>SuperAdmin</name>'
+    '<password>SUPER&SECRET</password></level></authorization_levels><server_options><name>SGRPG</name>'
+    '<password/><password_spectator></password_spectator></server_options>'
+    '<system_config><guestlist_filename/></system_config></dedicated>\n')
+fout = os.path.join(froot, "data")
+fcfg = {
+    "power": {},
+    "service": {"unit": "trackmania-comp@SGRPG", "sudo": True},
+    "live_controls": True,
+    "files": A.LF.load_files_config({
+        "userdata": froot, "match_settings": "Maps/MatchSettings/SGRPG.txt",
+        "dedicated_cfg": "Config/SGRPG_cfg.txt", "maps_folder": "SGRPG",
+    }, fout),
+}
+fcaps = A.capabilities(fcfg)
+check(fcaps["filesMode"] and fcaps["applyMode"] and fcaps["joinSettings"] and fcaps["start"] and fcaps["live"],
+      "direct filesMode + service advertises full panel capabilities without tmid-panel")
+ok_r, msg_r, rdata = A.run_files_command(fcfg, "read_setup", {})
+check(ok_r and rdata["setup"]["script"] == "Modes/CompBasic-RPG.Script.txt" and len(rdata["available"]) == 2
+      and len(rdata["modes"]) > 5, "direct read_setup returns setup, modes, settings, and available maps")
+new_plan = {"script": "Modes/CompBasic-RPG.Script.txt", "settings": {"S_TimeLimit": "1800", "S_TAStartTime": "21:00", "S_EventName": 'SG "RPG" Cup'},
+            "maps": ["SGRPG/Beta.Map.Gbx"], "roster": [{"login": "AL14-PFxSfa7VrRhin6AMg", "name": "Alice"}],
+            "whitelist": True, "match_key": None}
+ok_p, _, pdata = A.run_files_command(fcfg, "preview_setup", {"plan": new_plan})
+check(ok_p and "SGRPG.txt" in pdata["diffs"] and "SUPER&SECRET" not in json.dumps(pdata),
+      "direct preview_setup diffs files and never exposes secrets")
+ok_badrev, msg_badrev, _ = A.run_files_command(fcfg, "apply_setup", {"plan": new_plan, "rev": "wrongrev", "action": "save"})
+check((not ok_badrev) and "changed" in msg_badrev, "direct apply_setup refuses stale rev")
+ok_emptyrev, _, _ = A.run_files_command(fcfg, "apply_setup", {"plan": new_plan, "rev": "", "action": "save"})
+check(not ok_emptyrev, "direct apply_setup refuses empty rev")
+ok_a, msg_a, _ = A.run_files_command(fcfg, "apply_setup", {
+    "plan": new_plan, "rev": pdata["rev"], "action": "save", "passwords": {"password": "newjoin"},
+})
+check(ok_a and "join passwords updated" in msg_a, "direct apply_setup writes files and updates join password")
+cfg_after = open(os.path.join(froot, "Config", "SGRPG_cfg.txt"), encoding="utf-8").read()
+check("<password>SUPER&SECRET</password>" in cfg_after and "<password>newjoin</password>" in cfg_after
+      and "<system_config><guestlist_filename>guestlist_SGRPG.txt</guestlist_filename></system_config>" in cfg_after
+      and cfg_after.count("<guestlist_filename>") == 1 and cfg_after.count("<password>") == 2,
+      "dedicated_cfg patches <system_config><guestlist_filename/> and <server_options><password/> cleanly")
+ms_after = open(os.path.join(froot, "Maps", "MatchSettings", "SGRPG.txt"), encoding="utf-8").read()
+check('value="SG &quot;RPG&quot; Cup"' in ms_after, "quotes escaped in MatchSettings XML attributes")
+check(A.LF.read_setup(fcfg)["setup"]["whitelist"] is True and A.LF.read_setup(fcfg)["setup"]["match_key"] == "",
+      "whitelist read back from <system_config> and match_key: None stays empty")
+ok_am, msg_am = A.run_apply_mode(fcfg, {"target": "files", "script": "CompBasic-TA.Script.txt", "action": "save"})
+check(ok_am and "SGRPG.txt" in msg_am, "direct apply_mode target=files works without panel")
+import shutil as _shutil
+_shutil.rmtree(froot, ignore_errors=True)
 
 httpd.shutdown()
 L.release_lock(lock)

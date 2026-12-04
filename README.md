@@ -16,6 +16,7 @@ Standalone Python agent, round listener, and updater kit for connecting any **Tr
 | `agent/tmasiaserv_agent.py` | Main agent: live status, chat, round uploads, and remote match/player controls |
 | `agent/tmasiaserv_listener.py` | Core GBXRemote 2 XML-RPC listener and local JSONL/CSV recorder |
 | `agent/tmasiaserv_chat.py` | Optional in-game chat commands for your admins (off by default) |
+| `agent/tmasiaserv_files.py` + `agent/modes_spec.json` | Optional direct match setup on the server's own files (`files` block) |
 | `agent/agent.example.json` | Sample config template (download a pre-filled one from the site) |
 | `modes/` | Optional competition `.Script.txt` game modes (see `modes/README.md`) |
 | `scripts/update.sh` / `scripts/update.ps1` | Verified 1-command updaters (never touch `agent.json` or data folders) |
@@ -104,6 +105,39 @@ Let your admins run the match from the game chat. Add two lines to `agent/agent.
 - At most 5 commands per player every 10 seconds. `chat_tag` (default `TMAsia`) is the name shown in chat.
 - Do not turn this on while another controller already answers the same commands on the same server: every command would run twice.
 - The site shows an **In-game commands** badge once the agent reports it.
+
+---
+
+## Optional: start / stop / restart and match setup without a panel
+
+Two optional `agent.json` blocks let the site control a standalone server directly. Both are off unless you add them.
+
+### `service` (v5.3): Start / Stop / Restart
+
+```json
+"service": { "unit": "trackmania-comp@mine", "sudo": true }
+```
+
+The agent runs `sudo -n /usr/bin/systemctl <start|stop|restart> <unit>` for that one unit only (the unit name comes from your local file, never from the site). Allow exactly those three commands for the user the agent runs as, for example in `/etc/sudoers.d/tmasiaserv` (check with `visudo -c`):
+
+```
+trackmania ALL=(root) NOPASSWD: /usr/bin/systemctl start trackmania-comp@mine, /usr/bin/systemctl stop trackmania-comp@mine, /usr/bin/systemctl restart trackmania-comp@mine
+```
+
+`sudo` cannot work under `NoNewPrivileges=true`, so for this feature override that line in the agent's unit (`sudo systemctl edit tmasiaserv@<name>` and set `NoNewPrivileges=false`). Use `"sudo": false` if the agent already runs as a user that may call systemctl itself.
+
+### `files` (v5.4): match setup on the server's files
+
+```json
+"files": {
+  "userdata": "/opt/trackmania/UserData",
+  "match_settings": "Maps/MatchSettings/mine.txt",
+  "dedicated_cfg": "/opt/trackmania/UserData/Config/dedicated_cfg.txt",
+  "maps_root": "Maps/Mine"
+}
+```
+
+With this block the agent answers `read_setup`, `preview_setup`, `apply_setup` and `apply_mode` by reading and writing the MatchSettings file, guest list, match key and the join passwords / guest-list name in `dedicated_cfg.txt` itself (atomic writes, backups under `<out_dir>/setup-backups/`). Admin and master passwords are never read, sent or changed; map paths are checked to stay inside `maps_root`. It needs `tmasiaserv_files.py` and `modes_spec.json` next to the agent (the updaters install both) and the agent's user must be able to write those files (with the stock unit, add the folders to `ReadWritePaths=`). It is used when no local panel (`power` block) is configured, and combines with `service` to start / restart after saving.
 
 ---
 

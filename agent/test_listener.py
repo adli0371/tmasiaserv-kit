@@ -1,4 +1,4 @@
-"""Offline test of lvy_listener.py: fake GBXRemote server + fake HTTP endpoint.
+"""Offline test of tmasiaserv_listener.py: fake GBXRemote server + fake HTTP endpoint.
 
     python test_listener.py
 """

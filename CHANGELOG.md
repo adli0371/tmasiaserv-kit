@@ -1,5 +1,14 @@
 # Changelog
 
+## v5.4.0 (2026-12-04)
+- Added optional **direct files mode** (`"files"` block in `agent.json`, new `agent/tmasiaserv_files.py` + `agent/modes_spec.json`): `read_setup`, `preview_setup`, `apply_setup` and `apply_mode` run on the server's own files with no local panel. Atomic writes, backups, safe join-password edits that never touch admin / master passwords. Reports the `filesMode`, `applyMode` and `joinSettings` capabilities.
+- Audit fixes in the files mode: the guest-list filename is read and patched in `<system_config>` (not `<server_options>`), self-closing tags (`<password/>`, `<guestlist_filename/>`) are handled, `"` is escaped in MatchSettings attributes, an empty `S_PointsRepartition` is omitted, a non-empty `rev` is required, `.tmp` files and `setup-backups/` get private permissions, files are read as `utf-8-sig`, map paths are validated (`realpath` + `.map.gbx`), the map list is capped at 500, and the match key falls back to `upload.match_key_file`.
+- `S_TAStartTime` is cleared per match; `/points` accepts a negative winner place and `/start` picks the start-time setting the running mode has (chat commands).
+- The updaters (`scripts/update.sh`, `scripts/update.ps1`) install `tmasiaserv_files.py` and `modes_spec.json` too.
+
+## v5.3.0 (2026-12-03)
+- Added optional **direct systemd control** (`"service": {"unit": "...", "sudo": true}`): Start / Stop / Restart from the site through `sudo -n /usr/bin/systemctl`, no local panel needed. The unit name is validated and only ever comes from your local `agent.json`. See the README for the sudoers rule.
+
 ## v5.2.0 (2026-12-02)
 - Added optional **in-game chat commands** (`agent/tmasiaserv_chat.py`, off by default). Set `"chat_commands": true` and list `"chat_admins"` (logins or account IDs) in `agent.json`. Admins: `/skip` `/res` `/pause` `/resume` `/endround` `/startmatch` `/endwu` `/start HH:MM|off` `/spec` `/unspec` `/kick` `/points` `/say` `/players` `/key`. Everyone: `/help`, `/report` (to the admins on the server and the site's chat feed) and `/rec`. Every action is announced in chat with who did it; lines starting with `/` are never sent to the site except a `/report`; at most 5 commands per player per 10 s.
 - New `chatCommands` capability, so the site can show whether they are on. **Update the site first**: it rejects status updates with abilities it does not know.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""TMAsiaServ agent v5.1 (tmasiaserv-kit): connects a Trackmania 2020 Dedicated Server to TMAsia Server Controller.
+"""TMAsiaServ agent v5.4 (tmasiaserv-kit): connects a Trackmania 2020 Dedicated Server to TMAsia Server Controller.
 
     python tmasiaserv_agent.py agent.json            run (reconnects forever)
     python tmasiaserv_agent.py agent.json --check    connect to the game server, POST one status to the site, print the result
@@ -11,6 +11,10 @@ this file imports it and adds:
     1-click Race Control `startmatch`, and live `apply_mode` without needing another server controller.
   - Optional local-panel integration (`power: {panel_url (loopback), panel_token, server_id}`) for server
     start/stop/restart, files-mode match setup, and 1-shot file-merged `apply_mode`.
+  - Optional direct systemd control (`service: {unit, sudo}`, v5.3): start / stop / restart through
+    `sudo -n /usr/bin/systemctl`, no local panel needed.
+  - Optional direct files mode (`files: {userdata, match_settings, dedicated_cfg, ...}`, v5.4): read_setup /
+    preview_setup / apply_setup / apply_mode on the server's own files via tmasiaserv_files.py, no panel needed.
 
 Python 3.8+, standard library only. Passwords and keys are never printed or sent to the site.
 """
@@ -19,6 +23,7 @@ import math
 import os
 import re
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -29,6 +34,7 @@ import xmlrpc.client as xmlrpclib
 from xml.parsers.expat import ExpatError
 
 import tmasiaserv_chat as LC
+import tmasiaserv_files as LF
 import tmasiaserv_listener as L
 
 _UNSET = object()
@@ -39,7 +45,7 @@ _LINK_CODE_RE = re.compile(r"\$[lLhHpP](?:\[[^\]]*\])?")
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 AGENT_VERSION = "1"            # protocol version header the site expects
-AGENT_ID = "tmasiaserv/5.2"
+AGENT_ID = "tmasiaserv/5.4"
 EVENTS_INTERVAL = 2.5            # chat / record batches (the site allows 30 events requests a minute)
 STATUS_HEARTBEAT = 60
 STATUS_SECONDS = 5
@@ -66,6 +72,7 @@ PANEL_LIVE_CMDS = ("say", "pause", "resume", "endround", "restartmap", "nextmap"
 XMLRPC_EXTRA_CMDS = ("startmatch", "apply_preset")
 LIVE_CMDS = PANEL_LIVE_CMDS + XMLRPC_EXTRA_CMDS
 LOGIN_RE = re.compile(r"^[A-Za-z0-9_-]{22}$")
+UNIT_RE = re.compile(r"^[A-Za-z0-9_.@][A-Za-z0-9_.@-]{0,127}$")
 _RPC_LOCK = threading.Lock()
 LIVE_MAX_AGE_MS = 20000          # a live command that waited longer is not run (R3)
 POWER_MAX_AGE_MS = 55000         # start / stop / restart / save: matches site PICKUP_MS (60 s) without idle-poll false skips
@@ -107,6 +114,9 @@ def load_agent_config(path):
     pw = dict({"panel_url": "", "panel_token": "", "server_id": ""}, **(raw.get("power") or {}))
     cfg["power"] = {k: str(pw[k] or "").strip() for k in ("panel_url", "panel_token", "server_id")}
     cfg["power"]["panel_url"] = cfg["power"]["panel_url"].rstrip("/")
+    svc = raw.get("service") if isinstance(raw.get("service"), dict) else {}
+    cfg["service"] = {"unit": str(svc.get("unit") or "").strip(), "sudo": svc.get("sudo") is not False}
+    cfg["files"] = LF.load_files_config(raw.get("files"), cfg["out_dir"], cfg["upload"].get("match_key_file", ""))
     cfg["live_controls"] = bool(raw.get("live_controls", False))
     # In-game chat commands (tmasiaserv_chat.py): off unless asked for. Not next to another controller.
     cfg["chat_commands"] = raw.get("chat_commands") is True
@@ -135,14 +145,25 @@ def power_ready(power):
                 and panel_loopback(power["panel_url"]))
 
 
+def service_ready(svc):
+    """Direct systemd start / stop / restart (no local panel needed)."""
+    unit = str((svc or {}).get("unit") or "").strip()
+    return bool(unit and UNIT_RE.fullmatch(unit))
+
+
 def capabilities(cfg):
     caps = dict(CAPABILITIES)
     if power_ready(cfg.get("power")):
         caps.update(start=True, stop=True, restart=True, filesMode=bool(FILES["ok"]), applyMode=bool(FILES["ok"]),
                     live=bool(LIVE["ok"]), joinSettings=bool(FILES["ok"]))
-    elif cfg.get("live_controls"):
-        caps["live"] = True
-        caps["liveSetup"] = True
+    else:
+        if service_ready(cfg.get("service")):
+            caps.update(start=True, stop=True, restart=True)
+        if LF.files_ready(cfg):
+            caps.update(filesMode=True, applyMode=True, joinSettings=True)
+        if cfg.get("live_controls"):
+            caps["live"] = True
+            caps["liveSetup"] = True
     caps["chatCommands"] = bool(cfg.get("chat_commands"))
     return caps
 
@@ -501,6 +522,25 @@ def panel_power(power, action):
         return False, "panel unreachable (%s)" % type(e).__name__
 
 
+def service_power(svc, action):
+    """Run systemctl start / stop / restart directly for the locally configured unit (never from site input)."""
+    if action not in POWER_CMDS:
+        return False, "unsupported action"
+    unit = str((svc or {}).get("unit") or "").strip()
+    if not UNIT_RE.fullmatch(unit):
+        return False, "invalid service unit"
+    argv = (["sudo", "-n"] if (svc or {}).get("sudo", True) else []) + ["/usr/bin/systemctl", action, unit]
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=PANEL_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return False, "%s timed out" % action
+    except OSError as e:
+        return False, "systemctl failed (%s)" % type(e).__name__
+    if proc.returncode == 0:
+        return True, "%s sent" % action
+    return False, short_msg(proc.stderr or proc.stdout) or "systemctl exited %d" % proc.returncode
+
+
 def panel_json(power, method, path, body=None, timeout=PANEL_TIMEOUT):
     """Panel API call -> (True, parsed JSON) or (False, message <= 300 chars). Token only in the header."""
     url = "%s/api/%s" % (power["panel_url"], path)
@@ -612,9 +652,49 @@ def join_passwords_ok(change):
                     for v in change.values()))
 
 
+def _direct_files_command(cfg, cmd, args):
+    args = args if isinstance(args, dict) else {}
+    try:
+        if cmd == "read_setup":
+            return finish_data("setup read", LF.read_setup(cfg))
+        plan = args.get("plan")
+        if not isinstance(plan, dict):
+            return False, "plan missing", None
+        if "cfg" in plan:
+            return False, "plan must not contain cfg", None
+        if "remember" in plan:
+            return False, "plan must not contain remember", None
+        if cmd == "preview_setup":
+            return finish_data("preview ready", LF.preview_setup(cfg, plan))
+        action = args.get("action")
+        action = "" if action in (None, "", "save") else action
+        if action not in ("", "start", "restart"):
+            return False, "action must be save, start or restart", None
+        passwords = args.get("passwords")
+        if passwords is not None and not join_passwords_ok(passwords):
+            return False, "invalid join password change", None
+        power_fn = (lambda act: service_power(cfg["service"], act)) if service_ready(cfg.get("service")) else None
+        d = LF.apply_setup(cfg, plan, args.get("rev"), action, passwords=passwords, power_fn=power_fn)
+        written = ", ".join(d["written"]) if d["written"] else "none"
+        msg = "%s: wrote %s; backup %s; state %s" % (action or "save", written, d.get("backup") or "none", d.get("state") or "?")
+        if passwords is not None:
+            msg += "; join passwords updated"
+        if d.get("warnings"):
+            msg += "; %d warning(s): %s" % (len(d["warnings"]), "; ".join(str(w) for w in d["warnings"]))
+        return True, short_msg(msg), None
+    except LF.Refused as e:
+        return False, short_msg(e), None
+    except Exception as e:
+        return False, short_msg("setup error (%s)" % type(e).__name__), None
+
+
 def run_files_command(cfg, cmd, args):
     """read_setup / preview_setup / apply_setup -> (ok, message, data or None)."""
-    if cmd not in FILES_CMDS or not power_ready(cfg.get("power")):
+    if cmd not in FILES_CMDS:
+        return False, "not supported by this agent", None
+    if not power_ready(cfg.get("power")):
+        if LF.files_ready(cfg):
+            return _direct_files_command(cfg, cmd, args)
         return False, "not supported by this agent", None
     pw = cfg["power"]
     sid = urllib.parse.quote(pw["server_id"], safe="")
@@ -1079,18 +1159,30 @@ def _txt_setting(v):
 
 
 def _apply_mode_files(cfg, args):
-    """One-shot panel mode/preset apply: reads current server files locally over loopback, merges cleanly,
+    """One-shot mode/preset apply (via local panel OR direct filesMode): merges cleanly,
     preserves untouched roster/maps/picks/match_key, clears per-match leftovers, and applies with fresh rev."""
-    if not power_ready(cfg.get("power")):
-        return False, "not supported by this agent"
-    pw = cfg["power"]
-    sid = urllib.parse.quote(pw["server_id"], safe="")
-    ok, d = panel_json(pw, "GET", "server/" + sid)
-    if not ok:
-        return False, d
-    ok, modes_resp = panel_json(pw, "GET", "modes")
-    if not ok:
-        return False, modes_resp
+    use_direct = not power_ready(cfg.get("power"))
+    if use_direct:
+        if not LF.files_ready(cfg):
+            return False, "not supported by this agent"
+        try:
+            rs = LF.read_setup(cfg)
+        except Exception as e:
+            return False, short_msg("setup read failed (%s)" % type(e).__name__)
+        d = rs["setup"]
+        modes_resp = {"modes": rs["modes"], "settings": rs["settings"]}
+        direct_avail = rs["available"]
+        pw, sid = None, ""
+    else:
+        pw = cfg["power"]
+        sid = urllib.parse.quote(pw["server_id"], safe="")
+        ok, d = panel_json(pw, "GET", "server/" + sid)
+        if not ok:
+            return False, d
+        ok, modes_resp = panel_json(pw, "GET", "modes")
+        if not ok:
+            return False, modes_resp
+        direct_avail = []
 
     want_script = str(args.get("script") or "").strip()
     want_low = want_script.lower()
@@ -1100,7 +1192,7 @@ def _apply_mode_files(cfg, args):
     if target_mode is None:
         target_mode = next((m for m in panel_modes if _script_base(m.get("script")) == want_base), None)
     if target_mode is None:
-        return False, short_msg("mode %s is not available in this server's panel" % want_script)
+        return False, short_msg("mode %s is not available on this server" % want_script)
 
     spec = {k: v for k, v in (modes_resp.get("settings") or {}).items() if isinstance(v, dict)}
     cur_settings = {k: _txt_setting(v) for k, v in (d.get("settings") or {}).items()}
@@ -1136,14 +1228,16 @@ def _apply_mode_files(cfg, args):
     wanted_maps = args.get("maps") if isinstance(args.get("maps"), list) else []
     if wanted_maps:
         pool = list(entries(d.get("maps"), ("file", "name")))
-        if d.get("folder"):
+        extra_maps = direct_avail if use_direct else []
+        if not use_direct and d.get("folder"):
             f_ok, fol = panel_json(pw, "GET", "folder/" + urllib.parse.quote(str(d["folder"]), safe=""))
             if f_ok:
-                seen_files = {m["file"] for m in pool}
-                for item in entries(fol.get("maps"), ("file", "name")):
-                    if item.get("file") and item["file"] not in seen_files:
-                        pool.append(item)
-                        seen_files.add(item["file"])
+                extra_maps = entries(fol.get("maps"), ("file", "name"))
+        seen_files = {m["file"] for m in pool}
+        for item in extra_maps:
+            if item.get("file") and item["file"] not in seen_files:
+                pool.append(item)
+                seen_files.add(item["file"])
         by_file = {str(m["file"]).replace("\\", "/").lower(): m["file"] for m in pool if m.get("file")}
         by_base = {}
         for m in pool:
@@ -1195,9 +1289,18 @@ def _apply_mode_files(cfg, args):
         "whitelist": whitelist,
         "match_key": mk,
     }
-    ok, res = panel_json(pw, "POST", "apply/" + sid, {"plan": plan, "rev": d.get("rev"), "action": action})
-    if not ok:
-        return False, res
+    if use_direct:
+        try:
+            power_fn = (lambda act: service_power(cfg["service"], act)) if service_ready(cfg.get("service")) else None
+            res = LF.apply_setup(cfg, plan, d.get("rev"), action, power_fn=power_fn)
+        except LF.Refused as e:
+            return False, short_msg(e)
+        except Exception as e:
+            return False, short_msg("apply failed (%s)" % type(e).__name__)
+    else:
+        ok, res = panel_json(pw, "POST", "apply/" + sid, {"plan": plan, "rev": d.get("rev"), "action": action})
+        if not ok:
+            return False, res
     written = res.get("written")
     written = ", ".join(str(w) for w in written) if isinstance(written, list) else str(written or "none")
     label = str(args.get("name") or target_mode.get("label") or want_script).strip()[:40]
@@ -1337,8 +1440,11 @@ def run_apply_mode(cfg, args):
 
 
 def run_command(cfg, cmd):
-    if cmd in POWER_CMDS and power_ready(cfg.get("power")):
-        return panel_power(cfg["power"], cmd)
+    if cmd in POWER_CMDS:
+        if power_ready(cfg.get("power")):
+            return panel_power(cfg["power"], cmd)
+        if service_ready(cfg.get("service")):
+            return service_power(cfg["service"], cmd)
     return False, "not supported by this agent"
 
 
@@ -1614,6 +1720,9 @@ def main(argv):
                if pw["panel_url"] and not panel_loopback(pw["panel_url"])
                else "power needs panel_url, panel_token and server_id")
         print("WARNING: start / stop / restart disabled: %s" % why, file=sys.stderr)
+    svc = cfg.get("service") or {}
+    if svc.get("unit") and not service_ready(svc):
+        print("WARNING: direct service start / stop / restart disabled: invalid service.unit %r" % svc["unit"], file=sys.stderr)
     if "--check" in argv:
         return check(cfg)
     lock = L.take_lock(cfg["out_dir"])

@@ -88,6 +88,8 @@ install_atomic() {
 install_atomic "$SRC/agent/tmasiaserv_agent.py" "$KIT_DIR/agent/tmasiaserv_agent.py"
 install_atomic "$SRC/agent/tmasiaserv_listener.py" "$KIT_DIR/agent/tmasiaserv_listener.py"
 install_atomic "$SRC/agent/tmasiaserv_chat.py" "$KIT_DIR/agent/tmasiaserv_chat.py"
+[ -f "$SRC/agent/tmasiaserv_files.py" ] && install_atomic "$SRC/agent/tmasiaserv_files.py" "$KIT_DIR/agent/tmasiaserv_files.py"
+[ -f "$SRC/agent/modes_spec.json" ] && install_atomic "$SRC/agent/modes_spec.json" "$KIT_DIR/agent/modes_spec.json"
 [ -f "$SRC/agent/agent.example.json" ] && install_atomic "$SRC/agent/agent.example.json" "$KIT_DIR/agent/agent.example.json"
 if [ -d "$SRC/modes" ]; then
   mkdir -p "$KIT_DIR/modes"
