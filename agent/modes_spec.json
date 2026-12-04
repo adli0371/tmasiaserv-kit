@@ -1,0 +1,1302 @@
+{
+  "settings": {
+    "S_PointsLimit": {
+      "type": "integer",
+      "default": "100",
+      "help": "points to become a finalist"
+    },
+    "S_PointsRepartition": {
+      "type": "text",
+      "default": "",
+      "help": "points per position, e.g. 50,45,41,38 (empty = Nadeo default)"
+    },
+    "S_NbOfWinners": {
+      "type": "integer",
+      "default": "5",
+      "help": "winner spots, match ends when filled"
+    },
+    "S_RoundsPerMap": {
+      "type": "integer",
+      "default": "5",
+      "help": "rounds on each map"
+    },
+    "S_MapsPerMatch": {
+      "type": "integer",
+      "default": "0",
+      "help": "maps in the match (0 = every map)"
+    },
+    "S_FinishTimeout": {
+      "type": "integer",
+      "default": "-1",
+      "help": "seconds after the first finish (-1 = auto)"
+    },
+    "S_TimeLimit": {
+      "type": "integer",
+      "default": "300",
+      "help": "seconds per map"
+    },
+    "S_QualifySpots": {
+      "type": "integer",
+      "default": "8",
+      "help": "qualifying places (gold bar)"
+    },
+    "S_MissingPenalty": {
+      "type": "integer",
+      "default": "5",
+      "help": "missing map = slowest time + this many seconds"
+    },
+    "S_UseTieBreak": {
+      "type": "boolean",
+      "default": "1",
+      "help": "keep playing until a tie is broken"
+    },
+    "S_WarmUpNb": {
+      "type": "integer",
+      "default": "0",
+      "help": "warm-ups per map"
+    },
+    "S_WarmUpDuration": {
+      "type": "integer",
+      "default": "0",
+      "help": "seconds per warm-up"
+    },
+    "S_WarmUpTimeout": {
+      "type": "integer",
+      "default": "-1",
+      "help": "warm-up timeout"
+    },
+    "S_EventName": {
+      "type": "text",
+      "default": "",
+      "help": "event name: same all tournament (CSV files + tournament record)"
+    },
+    "S_RoundName": {
+      "type": "text",
+      "default": "",
+      "help": "stage / match, e.g. SF - Match 2 (stored with every round, shown next to the TR)"
+    },
+    "S_ShowRecords": {
+      "type": "boolean",
+      "default": "1",
+      "help": "tournament record / world record rows above the positions"
+    },
+    "S_MapWorldRecord": {
+      "type": "text",
+      "default": "",
+      "help": "world records MAPUID:ms:holder;... (use the world records step)"
+    },
+    "S_AutoWR": {
+      "type": "boolean",
+      "default": "1",
+      "help": "auto-fetch map WR + player PBs from Nadeo Live Services (1 = on)"
+    },
+    "S_CompetitionImage": {
+      "type": "text",
+      "default": "",
+      "help": "image URL above the tower, 780x240"
+    },
+    "S_DisableManiapubs": {
+      "type": "boolean",
+      "default": "0",
+      "help": "disable Nadeo Maniapubs on 3D stadium screens (1 = off)"
+    },
+    "S_StadiumSign155": {
+      "type": "text",
+      "default": "",
+      "help": "image URL for the 155 3D stadium screen (empty = off)"
+    },
+    "S_StadiumSign2x3": {
+      "type": "text",
+      "default": "",
+      "help": "image URL for the 2x3 3D stadium screen (empty = off)"
+    },
+    "S_StadiumSign64x10": {
+      "type": "text",
+      "default": "",
+      "help": "image URL for the 64x10 3D stadium screens (empty = off)"
+    },
+    "S_LiveJumbotron": {
+      "type": "boolean",
+      "default": "1",
+      "help": "live Enduro leaderboard & countdown on 16:9 stadium jumbotrons (1 = on)"
+    },
+    "S_Lives": {
+      "type": "integer",
+      "default": "3",
+      "help": "KO: starting lives per player (0 lives = eliminated)"
+    },
+    "S_EliminatedPlayersNbRanks": {
+      "type": "text",
+      "default": "8,16,16",
+      "help": "KO: rank thresholds adding +1 life lost per round (e.g. COTD: 8,16,16; empty = always 1)"
+    },
+    "S_LabAutoWR": {
+      "type": "boolean",
+      "default": "1",
+      "help": "Lab A3: fetch map WR + player PBs directly from Nadeo Live Services"
+    },
+    "S_PlayerProfilesUrl": {
+      "type": "text",
+      "default": "",
+      "help": "Lab B6: JSON URL for player profiles (empty = off)"
+    },
+    "S_LabSounds": {
+      "type": "boolean",
+      "default": "1",
+      "help": "Lab B7: play BestLap UI sound on new WR / winner"
+    },
+    "S_CustomUI": {
+      "type": "boolean",
+      "default": "1",
+      "help": "1 = TMID UI, 0 = Nadeo's UI"
+    },
+    "S_DebugLib_RestrictUIto": {
+      "type": "text",
+      "default": "",
+      "help": "who may add bots (empty = everyone)"
+    },
+    "S_DeniedPenalty": {
+      "type": "integer",
+      "default": "3",
+      "help": "points a finalist loses when they miss the win"
+    },
+    "S_PityMargin": {
+      "type": "integer",
+      "default": "9",
+      "help": "finalist at limit + this qualifies without a win (0 = off)"
+    },
+    "S_PointsLimitIncrease": {
+      "type": "integer",
+      "default": "5",
+      "help": "limit rise each time a finalist fails to win"
+    },
+    "S_PointsLimitMaxIncrease": {
+      "type": "integer",
+      "default": "25",
+      "help": "maximum total limit rise"
+    },
+    "S_FinalistsGain": {
+      "type": "boolean",
+      "default": "1",
+      "help": "1 = finalists keep scoring above the limit, 0 = stay on it (option A)"
+    },
+    "S_MatchTitle": {
+      "type": "text",
+      "default": "",
+      "help": "title above the tower, e.g. Grand Final"
+    },
+    "S_SpecHistory": {
+      "type": "boolean",
+      "default": "1",
+      "help": "spectators: round history card (1 = on)"
+    },
+    "S_StreakMin": {
+      "type": "integer",
+      "default": "3",
+      "help": "win streak: rounds won in a row before the fire badge shows (0 = off)"
+    },
+    "S_Lobby": {
+      "type": "boolean",
+      "default": "0",
+      "help": "lobby before the first map's warm-up (ends by Race Control, player count or time)"
+    },
+    "S_LobbyStartAt": {
+      "type": "integer",
+      "default": "0",
+      "help": "lobby: start automatically at this many players (0 = by hand only)"
+    },
+    "S_LobbyStartTime": {
+      "type": "text",
+      "default": "",
+      "help": "lobby: start at this time of day, HH:MM UTC+8 (empty = off; server started later = admin starts)"
+    },
+    "S_RestorePoints": {
+      "type": "text",
+      "default": "",
+      "help": "restore scores after a crash: login:points,... (-1 = winner 1st; set by the restore step)"
+    },
+    "S_RestoreLimit": {
+      "type": "integer",
+      "default": "0",
+      "help": "restore scores: limit to go on with (0 = keep; Finalist's raised limit)"
+    },
+    "S_LobbyGraceMinutes": {
+      "type": "integer",
+      "default": "10",
+      "help": "lobby with S_LobbyStartTime (CompBasic): minutes after the time to get everyone ready, then it starts with whoever is on"
+    },
+    "S_DuoTeams": {
+      "type": "text",
+      "default": "",
+      "help": "CompBasic-Duo: Team:login1:login2,Team2:login3:login4 (empty = everyone drives)"
+    },
+    "S_DuoSwapSeconds": {
+      "type": "integer",
+      "default": "3",
+      "help": "CompBasic-Duo: seconds after a give-up before the teammate spawns"
+    },
+    "S_DuoSwapZone": {
+      "type": "integer",
+      "default": "1",
+      "help": "CompBasic-Duo swap zone: 1 = the no-steering effect (a resting teammate presses READY / F8), 0 = start / lap line (driver asks, teammate confirms)"
+    },
+    "S_DuoGiveUpPenalty": {
+      "type": "integer",
+      "default": "2",
+      "help": "CompBasic-Duo: checkpoints a team loses when its driver gives up (0 = none)"
+    },
+    "S_SpecTabBind": {
+      "type": "integer",
+      "default": "3",
+      "help": "our Tab menu on the scoreboard key: 3 = everyone (Nadeo table unloaded), 1 = spectators only, 0 = Tab / RB spec only, 2 = spec only + keep Nadeo table"
+    },
+    "S_TAStartTime": {
+      "type": "text",
+      "default": "",
+      "help": "CompBasic-TA / RPG: start at HH:MM (UTC+8); nobody drives before, then everyone spawns; empty = right after the warm-up"
+    },
+    "S_DuoStintTimer": {
+      "type": "boolean",
+      "default": "1",
+      "help": "CompBasic-Duo: our stint timer instead of the game's chrono (which restarts at a give up); off if the chrono's removal breaks something"
+    },
+    "S_DuoTabBind": {
+      "type": "boolean",
+      "default": "1",
+      "help": "CompBasic-Duo test: our Tab menu opens with each player's own scoreboard key (Nadeo's table unloaded); off = Tab key / RB only"
+    },
+    "S_DuoStartTime": {
+      "type": "text",
+      "default": "",
+      "help": "CompBasic-Duo: start at HH:MM (UTC+8); nobody drives before, then the first driver of each team spawns and the time limit starts; empty = right after the warm-up"
+    },
+    "S_SoloGiveUpPenalty": {
+      "type": "integer",
+      "default": "2",
+      "help": "CompBasic-Solo: checkpoints a player loses when they give up (0 = none)"
+    },
+    "S_SoloStintTimer": {
+      "type": "boolean",
+      "default": "0",
+      "help": "CompBasic-Solo: our ON TRACK timer instead of the game's chrono (which restarts at a give up)"
+    },
+    "S_SoloTabBind": {
+      "type": "boolean",
+      "default": "1",
+      "help": "CompBasic-Solo: our Tab menu opens with each player's own scoreboard key (Nadeo's table unloaded); off = Tab key / RB only"
+    },
+    "S_SoloStartTime": {
+      "type": "text",
+      "default": "",
+      "help": "CompBasic-Solo: start at HH:MM (UTC+8); nobody drives before, then everyone spawns and the time limit starts; empty = right after the warm-up"
+    },
+    "S_InfiniteLaps": {
+      "type": "boolean",
+      "default": "1",
+      "help": "never end a race on the map's lap count (CompBasic-Duo default on; Nadeo ModeBase setting)"
+    },
+    "S_LobbyTimeMinPlayers": {
+      "type": "integer",
+      "default": "5",
+      "help": "lobby: players needed to start at S_LobbyStartTime"
+    },
+    "S_LobbyTimeCountdown": {
+      "type": "integer",
+      "default": "30",
+      "help": "lobby: countdown in seconds when S_LobbyStartTime starts the match"
+    },
+    "S_LobbySkipMap": {
+      "type": "boolean",
+      "default": "0",
+      "help": "lobby: 1 = when the lobby ends go straight to the next map (its warm-up there; lobby map not raced)"
+    },
+    "S_LobbyOnce": {
+      "type": "boolean",
+      "default": "0",
+      "help": "lobby: 1 = only before the first cup after the server starts, 0 = before every cup"
+    },
+    "S_SpecNadeoTab": {
+      "type": "boolean",
+      "default": "0",
+      "help": "spectators: 1 = Nadeo's scores table (like players), 0 = our Tab menu + results pop-up"
+    },
+    "S_LobbyMaxMinutes": {
+      "type": "integer",
+      "default": "60",
+      "help": "lobby: fallback limit in minutes (0 = no limit, only Race Control / player count starts)"
+    },
+    "S_Roster": {
+      "type": "text",
+      "default": "",
+      "help": "KTN roster login:Name,... (use the roster step; empty = anyone may race)"
+    },
+    "S_PauseWaitMinutes": {
+      "type": "integer",
+      "default": "5",
+      "help": "KTN auto pause: minutes to wait for a disconnected roster player"
+    },
+    "S_ResumeCountdown": {
+      "type": "integer",
+      "default": "30",
+      "help": "KTN: seconds of countdown before the match resumes"
+    },
+    "S_MapPicks": {
+      "type": "text",
+      "default": "",
+      "help": "pick & ban owners in playlist order (set by the pick & ban step)"
+    },
+    "S_MapSelection": {
+      "type": "integer",
+      "default": "0",
+      "help": "CN pick: 0 = off, 5 = BO5, 7 = BO7 (playlist must be exactly 7 different maps)"
+    },
+    "S_MapSeeds": {
+      "type": "text",
+      "default": "",
+      "help": "CN pick: the 4 seeds' logins, seed 1..4, comma separated"
+    },
+    "S_MapSelectionTestLogin": {
+      "type": "text",
+      "default": "",
+      "help": "CN pick test: this login picks for all 4 seeds (empty before a real match)"
+    },
+    "S_MapPickTimeout": {
+      "type": "integer",
+      "default": "60",
+      "help": "CN pick: seconds per pick, then a random unpicked map"
+    },
+    "S_MapOrder": {
+      "type": "integer",
+      "default": "2",
+      "help": "map order card at each map start: 0 = off, 1 = spectators, 2 = everyone"
+    },
+    "S_CustomTags": {
+      "type": "boolean",
+      "default": "0",
+      "help": "custom tags: 1 = only the tags in S_Tags (others none), 0 = players' own in-game club tags"
+    },
+    "S_Tags": {
+      "type": "text",
+      "default": "",
+      "help": "custom tags login:TAG,... ; when S_CustomTags is 1 everyone not listed has no tag"
+    },
+    "S_Names": {
+      "type": "text",
+      "default": "",
+      "help": "custom names in our HUD login:Name,... (empty = own names; Nadeo's UI keeps the real name)"
+    }
+  },
+  "modes": [
+    {
+      "label": "CompBasic-CupF",
+      "script": "Modes/CompBasic-CupF.Script.txt",
+      "names": [
+        "S_PointsLimit",
+        "S_PointsRepartition",
+        "S_NbOfWinners",
+        "S_RoundsPerMap",
+        "S_FinishTimeout",
+        "S_WarmUpNb",
+        "S_WarmUpDuration",
+        "S_WarmUpTimeout",
+        "S_EventName",
+        "S_CompetitionImage",
+        "S_CustomUI",
+        "S_MapOrder",
+        "S_StreakMin",
+        "S_CustomTags",
+        "S_Tags",
+        "S_Names",
+        "S_RoundName",
+        "S_ShowRecords",
+        "S_MapWorldRecord",
+        "S_AutoWR",
+        "S_Lobby",
+        "S_LobbyStartAt",
+        "S_LobbyMaxMinutes",
+        "S_RestorePoints",
+        "S_RestoreLimit",
+        "S_DisableManiapubs",
+        "S_StadiumSign155",
+        "S_StadiumSign2x3",
+        "S_StadiumSign64x10",
+        "S_SpecTabBind",
+        "S_MapPicks",
+        "S_Roster",
+        "S_LobbyStartTime",
+        "S_LobbyGraceMinutes"
+      ],
+      "overrides": {},
+      "desc": "Cup with finalists, grey UI, spectator extras + pick & ban map order (untested)"
+    },
+    {
+      "label": "CompBasic-KO (Knockout with Lives)",
+      "script": "Modes/CompBasic-KO.Script.txt",
+      "names": [
+        "S_NbOfWinners",
+        "S_RoundsPerMap",
+        "S_FinishTimeout",
+        "S_WarmUpNb",
+        "S_WarmUpDuration",
+        "S_WarmUpTimeout",
+        "S_EventName",
+        "S_CompetitionImage",
+        "S_CustomUI",
+        "S_MapOrder",
+        "S_StreakMin",
+        "S_CustomTags",
+        "S_Tags",
+        "S_Names",
+        "S_RoundName",
+        "S_ShowRecords",
+        "S_MapWorldRecord",
+        "S_AutoWR",
+        "S_Lobby",
+        "S_LobbyStartAt",
+        "S_LobbyMaxMinutes",
+        "S_DisableManiapubs",
+        "S_StadiumSign155",
+        "S_StadiumSign2x3",
+        "S_StadiumSign64x10",
+        "S_Lives",
+        "S_EliminatedPlayersNbRanks",
+        "S_SpecTabBind",
+        "S_MapPicks",
+        "S_Roster",
+        "S_LobbyStartTime",
+        "S_LobbyGraceMinutes"
+      ],
+      "overrides": {
+        "S_NbOfWinners": "1",
+        "S_RoundsPerMap": "3"
+      },
+      "desc": "Knockout with lives (hearts on tower at round start & Tab menu; COTD-style S_EliminatedPlayersNbRanks)"
+    },
+    {
+      "label": "CompBasic-KO + test bots",
+      "script": "Modes/TM_DebugMode_KO.Script.txt",
+      "names": [
+        "S_NbOfWinners",
+        "S_RoundsPerMap",
+        "S_FinishTimeout",
+        "S_WarmUpNb",
+        "S_WarmUpDuration",
+        "S_WarmUpTimeout",
+        "S_EventName",
+        "S_CompetitionImage",
+        "S_CustomUI",
+        "S_MapOrder",
+        "S_StreakMin",
+        "S_CustomTags",
+        "S_Tags",
+        "S_Names",
+        "S_RoundName",
+        "S_ShowRecords",
+        "S_MapWorldRecord",
+        "S_AutoWR",
+        "S_Lobby",
+        "S_LobbyStartAt",
+        "S_LobbyMaxMinutes",
+        "S_DisableManiapubs",
+        "S_StadiumSign155",
+        "S_StadiumSign2x3",
+        "S_StadiumSign64x10",
+        "S_Lives",
+        "S_EliminatedPlayersNbRanks",
+        "S_DebugLib_RestrictUIto",
+        "S_SpecTabBind",
+        "S_MapPicks",
+        "S_Roster",
+        "S_LobbyStartTime",
+        "S_LobbyGraceMinutes"
+      ],
+      "overrides": {
+        "S_NbOfWinners": "1",
+        "S_RoundsPerMap": "3",
+        "S_EventName": "KO test"
+      },
+      "desc": "CompBasic-KO with Nadeo's bot menu, for testing alone"
+    },
+    {
+      "label": "CompBasic-CupF LAB (A3/B6/B7 test)",
+      "script": "Modes/CompBasic-CupF-Lab.Script.txt",
+      "names": [
+        "S_PointsLimit",
+        "S_PointsRepartition",
+        "S_NbOfWinners",
+        "S_RoundsPerMap",
+        "S_FinishTimeout",
+        "S_WarmUpNb",
+        "S_WarmUpDuration",
+        "S_WarmUpTimeout",
+        "S_EventName",
+        "S_CompetitionImage",
+        "S_CustomUI",
+        "S_MapOrder",
+        "S_StreakMin",
+        "S_CustomTags",
+        "S_Tags",
+        "S_Names",
+        "S_RoundName",
+        "S_ShowRecords",
+        "S_MapWorldRecord",
+        "S_AutoWR",
+        "S_Lobby",
+        "S_LobbyStartAt",
+        "S_LobbyMaxMinutes",
+        "S_RestorePoints",
+        "S_RestoreLimit",
+        "S_DisableManiapubs",
+        "S_StadiumSign155",
+        "S_StadiumSign2x3",
+        "S_StadiumSign64x10",
+        "S_SpecTabBind",
+        "S_MapPicks",
+        "S_Roster",
+        "S_LobbyStartTime",
+        "S_LobbyGraceMinutes",
+        "S_PlayerProfilesUrl"
+      ],
+      "overrides": {},
+      "desc": "Isolated CupF copy testing A3 server WR/PB, B6 JSON profiles, B7 UI sounds, A4 separate diag layer"
+    },
+    {
+      "label": "CompBasic-CupF LAB + test bots",
+      "script": "Modes/TM_DebugMode_CupFLab.Script.txt",
+      "names": [
+        "S_PointsLimit",
+        "S_PointsRepartition",
+        "S_NbOfWinners",
+        "S_RoundsPerMap",
+        "S_FinishTimeout",
+        "S_WarmUpNb",
+        "S_WarmUpDuration",
+        "S_WarmUpTimeout",
+        "S_EventName",
+        "S_CompetitionImage",
+        "S_CustomUI",
+        "S_MapOrder",
+        "S_StreakMin",
+        "S_CustomTags",
+        "S_Tags",
+        "S_Names",
+        "S_RoundName",
+        "S_ShowRecords",
+        "S_MapWorldRecord",
+        "S_AutoWR",
+        "S_Lobby",
+        "S_LobbyStartAt",
+        "S_LobbyMaxMinutes",
+        "S_RestorePoints",
+        "S_RestoreLimit",
+        "S_DisableManiapubs",
+        "S_StadiumSign155",
+        "S_StadiumSign2x3",
+        "S_StadiumSign64x10",
+        "S_SpecTabBind",
+        "S_MapPicks",
+        "S_Roster",
+        "S_LobbyStartTime",
+        "S_LobbyGraceMinutes",
+        "S_PlayerProfilesUrl",
+        "S_DebugLib_RestrictUIto"
+      ],
+      "overrides": {
+        "S_EventName": "Lab test"
+      },
+      "desc": "CompBasic-CupF LAB with Nadeo's bot menu, for testing alone"
+    },
+    {
+      "label": "CupCustom-CN (red / yellow, Chinese)",
+      "script": "Modes/CupCustom-CN.Script.txt",
+      "names": [
+        "S_PointsLimit",
+        "S_PointsRepartition",
+        "S_NbOfWinners",
+        "S_RoundsPerMap",
+        "S_FinishTimeout",
+        "S_WarmUpNb",
+        "S_WarmUpDuration",
+        "S_WarmUpTimeout",
+        "S_EventName",
+        "S_CompetitionImage",
+        "S_CustomUI",
+        "S_MapOrder",
+        "S_StreakMin",
+        "S_CustomTags",
+        "S_Tags",
+        "S_Names",
+        "S_RoundName",
+        "S_ShowRecords",
+        "S_MapWorldRecord",
+        "S_AutoWR",
+        "S_Lobby",
+        "S_LobbyStartAt",
+        "S_LobbyMaxMinutes",
+        "S_RestorePoints",
+        "S_RestoreLimit",
+        "S_DisableManiapubs",
+        "S_StadiumSign155",
+        "S_StadiumSign2x3",
+        "S_StadiumSign64x10",
+        "S_SpecTabBind",
+        "S_MapPicks",
+        "S_Roster",
+        "S_LobbyStartTime",
+        "S_LobbyGraceMinutes",
+        "S_MapSelection",
+        "S_MapSeeds",
+        "S_MapSelectionTestLogin",
+        "S_MapPickTimeout"
+      ],
+      "overrides": {},
+      "desc": "CupF rules, red / yellow UI, Simplified Chinese text; BO5 / BO7 map pick (S_MapSelection, off by default)"
+    },
+    {
+      "label": "CupCustom PACE (gold / navy)",
+      "script": "Modes/CupCustom-PACE.Script.txt",
+      "names": [
+        "S_PointsLimit",
+        "S_PointsRepartition",
+        "S_NbOfWinners",
+        "S_RoundsPerMap",
+        "S_FinishTimeout",
+        "S_WarmUpNb",
+        "S_WarmUpDuration",
+        "S_WarmUpTimeout",
+        "S_EventName",
+        "S_CompetitionImage",
+        "S_CustomUI",
+        "S_MapOrder",
+        "S_StreakMin",
+        "S_CustomTags",
+        "S_Tags",
+        "S_Names",
+        "S_RoundName",
+        "S_ShowRecords",
+        "S_MapWorldRecord",
+        "S_AutoWR",
+        "S_Lobby",
+        "S_LobbyStartAt",
+        "S_LobbyMaxMinutes",
+        "S_RestorePoints",
+        "S_RestoreLimit",
+        "S_DisableManiapubs",
+        "S_StadiumSign155",
+        "S_StadiumSign2x3",
+        "S_StadiumSign64x10",
+        "S_SpecTabBind",
+        "S_MapPicks",
+        "S_Roster",
+        "S_LobbyStartTime",
+        "S_LobbyGraceMinutes"
+      ],
+      "overrides": {},
+      "desc": "CupF rules, gold / dark blue UI (2026-12-02, test)"
+    },
+    {
+      "label": "CupCustom FAST (green / black)",
+      "script": "Modes/CupCustom-FAST.Script.txt",
+      "names": [
+        "S_PointsLimit",
+        "S_PointsRepartition",
+        "S_NbOfWinners",
+        "S_RoundsPerMap",
+        "S_FinishTimeout",
+        "S_WarmUpNb",
+        "S_WarmUpDuration",
+        "S_WarmUpTimeout",
+        "S_EventName",
+        "S_CompetitionImage",
+        "S_CustomUI",
+        "S_MapOrder",
+        "S_StreakMin",
+        "S_CustomTags",
+        "S_Tags",
+        "S_Names",
+        "S_RoundName",
+        "S_ShowRecords",
+        "S_MapWorldRecord",
+        "S_AutoWR",
+        "S_Lobby",
+        "S_LobbyStartAt",
+        "S_LobbyMaxMinutes",
+        "S_RestorePoints",
+        "S_RestoreLimit",
+        "S_DisableManiapubs",
+        "S_StadiumSign155",
+        "S_StadiumSign2x3",
+        "S_StadiumSign64x10",
+        "S_SpecTabBind",
+        "S_MapPicks",
+        "S_Roster",
+        "S_LobbyStartTime",
+        "S_LobbyGraceMinutes"
+      ],
+      "overrides": {},
+      "desc": "CupF rules, green / black UI (2026-12-02, test)"
+    },
+    {
+      "label": "CupCustom PACE + test bots",
+      "script": "Modes/TM_DebugMode_PACE.Script.txt",
+      "names": [
+        "S_PointsLimit",
+        "S_PointsRepartition",
+        "S_NbOfWinners",
+        "S_RoundsPerMap",
+        "S_FinishTimeout",
+        "S_WarmUpNb",
+        "S_WarmUpDuration",
+        "S_WarmUpTimeout",
+        "S_EventName",
+        "S_CompetitionImage",
+        "S_CustomUI",
+        "S_MapOrder",
+        "S_StreakMin",
+        "S_CustomTags",
+        "S_Tags",
+        "S_Names",
+        "S_RoundName",
+        "S_ShowRecords",
+        "S_MapWorldRecord",
+        "S_AutoWR",
+        "S_Lobby",
+        "S_LobbyStartAt",
+        "S_LobbyMaxMinutes",
+        "S_RestorePoints",
+        "S_RestoreLimit",
+        "S_DisableManiapubs",
+        "S_StadiumSign155",
+        "S_StadiumSign2x3",
+        "S_StadiumSign64x10",
+        "S_SpecTabBind",
+        "S_MapPicks",
+        "S_Roster",
+        "S_LobbyStartTime",
+        "S_LobbyGraceMinutes",
+        "S_DebugLib_RestrictUIto"
+      ],
+      "overrides": {
+        "S_EventName": "Debug test"
+      },
+      "desc": "CupCustom PACE with Nadeo's bot menu, for testing alone"
+    },
+    {
+      "label": "CupCustom FAST + test bots",
+      "script": "Modes/TM_DebugMode_FAST.Script.txt",
+      "names": [
+        "S_PointsLimit",
+        "S_PointsRepartition",
+        "S_NbOfWinners",
+        "S_RoundsPerMap",
+        "S_FinishTimeout",
+        "S_WarmUpNb",
+        "S_WarmUpDuration",
+        "S_WarmUpTimeout",
+        "S_EventName",
+        "S_CompetitionImage",
+        "S_CustomUI",
+        "S_MapOrder",
+        "S_StreakMin",
+        "S_CustomTags",
+        "S_Tags",
+        "S_Names",
+        "S_RoundName",
+        "S_ShowRecords",
+        "S_MapWorldRecord",
+        "S_AutoWR",
+        "S_Lobby",
+        "S_LobbyStartAt",
+        "S_LobbyMaxMinutes",
+        "S_RestorePoints",
+        "S_RestoreLimit",
+        "S_DisableManiapubs",
+        "S_StadiumSign155",
+        "S_StadiumSign2x3",
+        "S_StadiumSign64x10",
+        "S_SpecTabBind",
+        "S_MapPicks",
+        "S_Roster",
+        "S_LobbyStartTime",
+        "S_LobbyGraceMinutes",
+        "S_DebugLib_RestrictUIto"
+      ],
+      "overrides": {
+        "S_EventName": "Debug test"
+      },
+      "desc": "CupCustom FAST with Nadeo's bot menu, for testing alone"
+    },
+    {
+      "label": "CupCustom-CN + test bots",
+      "script": "Modes/TM_DebugMode_CN.Script.txt",
+      "names": [
+        "S_PointsLimit",
+        "S_PointsRepartition",
+        "S_NbOfWinners",
+        "S_RoundsPerMap",
+        "S_FinishTimeout",
+        "S_WarmUpNb",
+        "S_WarmUpDuration",
+        "S_WarmUpTimeout",
+        "S_EventName",
+        "S_CompetitionImage",
+        "S_CustomUI",
+        "S_MapOrder",
+        "S_StreakMin",
+        "S_CustomTags",
+        "S_Tags",
+        "S_Names",
+        "S_RoundName",
+        "S_ShowRecords",
+        "S_MapWorldRecord",
+        "S_AutoWR",
+        "S_Lobby",
+        "S_LobbyStartAt",
+        "S_LobbyMaxMinutes",
+        "S_RestorePoints",
+        "S_RestoreLimit",
+        "S_DisableManiapubs",
+        "S_StadiumSign155",
+        "S_StadiumSign2x3",
+        "S_StadiumSign64x10",
+        "S_SpecTabBind",
+        "S_MapPicks",
+        "S_Roster",
+        "S_LobbyStartTime",
+        "S_LobbyGraceMinutes",
+        "S_MapSelection",
+        "S_MapSeeds",
+        "S_MapSelectionTestLogin",
+        "S_MapPickTimeout",
+        "S_DebugLib_RestrictUIto"
+      ],
+      "overrides": {
+        "S_EventName": "Debug test"
+      },
+      "desc": "CupCustom-CN with Nadeo's bot menu, for testing alone"
+    },
+    {
+      "label": "CupCustom-CN PICK (CN team's file, test)",
+      "script": "Modes/CupCustom-CN-Pick.Script.txt",
+      "names": [
+        "S_PointsLimit",
+        "S_PointsRepartition",
+        "S_NbOfWinners",
+        "S_RoundsPerMap",
+        "S_FinishTimeout",
+        "S_WarmUpNb",
+        "S_WarmUpDuration",
+        "S_WarmUpTimeout",
+        "S_EventName",
+        "S_CompetitionImage",
+        "S_CustomUI",
+        "S_MapOrder",
+        "S_StreakMin",
+        "S_CustomTags",
+        "S_Tags",
+        "S_Names",
+        "S_RoundName",
+        "S_ShowRecords",
+        "S_MapWorldRecord",
+        "S_AutoWR",
+        "S_Lobby",
+        "S_LobbyStartAt",
+        "S_LobbyMaxMinutes",
+        "S_RestorePoints",
+        "S_RestoreLimit",
+        "S_DisableManiapubs",
+        "S_StadiumSign155",
+        "S_StadiumSign2x3",
+        "S_StadiumSign64x10",
+        "S_SpecTabBind",
+        "S_MapPicks",
+        "S_Roster",
+        "S_LobbyStartTime",
+        "S_LobbyGraceMinutes",
+        "S_MapSelection",
+        "S_MapSeeds",
+        "S_MapSelectionTestLogin",
+        "S_MapPickTimeout"
+      ],
+      "overrides": {
+        "S_MapSelectionTestLogin": ""
+      },
+      "desc": "The CN team's edit (2026-12-02): BO5 / BO7 map picks by 4 seeds; older base (TMID.* callbacks); needs exactly 7 maps"
+    },
+    {
+      "label": "CompBasic-Rounds",
+      "script": "Modes/CompBasic-Rounds.Script.txt",
+      "names": [
+        "S_PointsRepartition",
+        "S_RoundsPerMap",
+        "S_MapsPerMatch",
+        "S_FinishTimeout",
+        "S_WarmUpNb",
+        "S_WarmUpDuration",
+        "S_WarmUpTimeout",
+        "S_EventName",
+        "S_CompetitionImage",
+        "S_CustomUI",
+        "S_MapOrder",
+        "S_StreakMin",
+        "S_CustomTags",
+        "S_Tags",
+        "S_Names",
+        "S_RoundName",
+        "S_ShowRecords",
+        "S_MapWorldRecord",
+        "S_AutoWR",
+        "S_Lobby",
+        "S_LobbyStartAt",
+        "S_LobbyMaxMinutes",
+        "S_RestorePoints",
+        "S_RestoreLimit",
+        "S_DisableManiapubs",
+        "S_StadiumSign155",
+        "S_StadiumSign2x3",
+        "S_StadiumSign64x10",
+        "S_SpecTabBind",
+        "S_MapPicks",
+        "S_Roster",
+        "S_LobbyStartTime",
+        "S_LobbyGraceMinutes"
+      ],
+      "overrides": {},
+      "desc": "seeding: set rounds on every map, points added up, no finalist (untested)"
+    },
+    {
+      "label": "CompBasic-TA",
+      "script": "Modes/CompBasic-TA.Script.txt",
+      "names": [
+        "S_SpecTabBind",
+        "S_TimeLimit",
+        "S_QualifySpots",
+        "S_MissingPenalty",
+        "S_WarmUpNb",
+        "S_WarmUpDuration",
+        "S_WarmUpTimeout",
+        "S_EventName",
+        "S_RoundName",
+        "S_CompetitionImage",
+        "S_CustomUI",
+        "S_MapOrder",
+        "S_CustomTags",
+        "S_Tags",
+        "S_Names",
+        "S_Roster",
+        "S_TAStartTime",
+        "S_DisableManiapubs",
+        "S_StadiumSign155",
+        "S_StadiumSign2x3",
+        "S_StadiumSign64x10"
+      ],
+      "overrides": {},
+      "desc": "qualifying: TA on every map, times added up (untested)"
+    },
+    {
+      "label": "CompBasic-RPG",
+      "script": "Modes/CompBasic-RPG.Script.txt",
+      "names": [
+        "S_SpecTabBind",
+        "S_TimeLimit",
+        "S_WarmUpNb",
+        "S_WarmUpDuration",
+        "S_WarmUpTimeout",
+        "S_EventName",
+        "S_RoundName",
+        "S_CompetitionImage",
+        "S_CustomUI",
+        "S_CustomTags",
+        "S_Tags",
+        "S_Names",
+        "S_Roster",
+        "S_TAStartTime",
+        "S_DisableManiapubs",
+        "S_StadiumSign155",
+        "S_StadiumSign2x3",
+        "S_StadiumSign64x10"
+      ],
+      "overrides": {
+        "S_TimeLimit": "0"
+      },
+      "desc": "RPG: one map, live checkpoint order on the left, no time limit, no qualifying (untested)"
+    },
+    {
+      "label": "CompBasic-Duo",
+      "script": "Modes/CompBasic-Duo.Script.txt",
+      "names": [
+        "S_TimeLimit",
+        "S_WarmUpNb",
+        "S_WarmUpDuration",
+        "S_WarmUpTimeout",
+        "S_EventName",
+        "S_RoundName",
+        "S_CompetitionImage",
+        "S_CustomUI",
+        "S_CustomTags",
+        "S_Tags",
+        "S_Names",
+        "S_DisableManiapubs",
+        "S_StadiumSign155",
+        "S_StadiumSign2x3",
+        "S_StadiumSign64x10",
+        "S_DuoTeams",
+        "S_DuoSwapSeconds",
+        "S_DuoSwapZone",
+        "S_DuoStartTime",
+        "S_DuoGiveUpPenalty",
+        "S_InfiniteLaps",
+        "S_DuoStintTimer",
+        "S_DuoTabBind",
+        "S_LiveJumbotron"
+      ],
+      "overrides": {
+        "S_TimeLimit": "3600"
+      },
+      "desc": "duo relay: teams share one car, SWAP button (or F8) hands over, most checkpoints in 1 hour (untested)"
+    },
+    {
+      "label": "CompBasic-Solo",
+      "script": "Modes/CompBasic-Solo.Script.txt",
+      "names": [
+        "S_TimeLimit",
+        "S_WarmUpNb",
+        "S_WarmUpDuration",
+        "S_WarmUpTimeout",
+        "S_EventName",
+        "S_RoundName",
+        "S_CompetitionImage",
+        "S_CustomUI",
+        "S_CustomTags",
+        "S_Tags",
+        "S_Names",
+        "S_Roster",
+        "S_DisableManiapubs",
+        "S_StadiumSign155",
+        "S_StadiumSign2x3",
+        "S_StadiumSign64x10",
+        "S_SoloStartTime",
+        "S_SoloGiveUpPenalty",
+        "S_InfiniteLaps",
+        "S_SoloStintTimer",
+        "S_SoloTabBind",
+        "S_LiveJumbotron"
+      ],
+      "overrides": {
+        "S_TimeLimit": "3600"
+      },
+      "desc": "solo endurance: everyone drives, most checkpoints in 1 hour wins (2026-11-26, untested)"
+    },
+    {
+      "label": "CompBasic-TA + test bots",
+      "script": "Modes/TM_DebugMode_TA.Script.txt",
+      "names": [
+        "S_SpecTabBind",
+        "S_TimeLimit",
+        "S_QualifySpots",
+        "S_MissingPenalty",
+        "S_WarmUpNb",
+        "S_WarmUpDuration",
+        "S_WarmUpTimeout",
+        "S_EventName",
+        "S_RoundName",
+        "S_CompetitionImage",
+        "S_CustomUI",
+        "S_MapOrder",
+        "S_CustomTags",
+        "S_Tags",
+        "S_Names",
+        "S_Roster",
+        "S_TAStartTime",
+        "S_DisableManiapubs",
+        "S_StadiumSign155",
+        "S_StadiumSign2x3",
+        "S_StadiumSign64x10",
+        "S_DebugLib_RestrictUIto"
+      ],
+      "overrides": {
+        "S_EventName": "Debug test"
+      },
+      "desc": "CompBasic-TA with Nadeo's bot menu, for testing alone"
+    },
+    {
+      "label": "Cup-FN26",
+      "script": "Modes/Cup-FN26.Script.txt",
+      "names": [
+        "S_PointsLimit",
+        "S_PointsRepartition",
+        "S_NbOfWinners",
+        "S_RoundsPerMap",
+        "S_FinishTimeout",
+        "S_WarmUpNb",
+        "S_WarmUpDuration",
+        "S_WarmUpTimeout",
+        "S_EventName",
+        "S_CompetitionImage",
+        "S_CustomUI",
+        "S_MapOrder",
+        "S_StreakMin",
+        "S_CustomTags",
+        "S_Tags",
+        "S_Names",
+        "S_RoundName",
+        "S_ShowRecords",
+        "S_MapWorldRecord",
+        "S_AutoWR",
+        "S_Lobby",
+        "S_LobbyStartAt",
+        "S_LobbyMaxMinutes",
+        "S_RestorePoints",
+        "S_RestoreLimit",
+        "S_DisableManiapubs",
+        "S_StadiumSign155",
+        "S_StadiumSign2x3",
+        "S_StadiumSign64x10",
+        "S_LobbyStartTime",
+        "S_LobbyTimeMinPlayers",
+        "S_LobbyTimeCountdown",
+        "S_LobbySkipMap",
+        "S_LobbyOnce",
+        "S_SpecNadeoTab",
+        "S_SpecTabBind"
+      ],
+      "overrides": {
+        "S_LobbyOnce": "1",
+        "S_SpecNadeoTab": "1"
+      },
+      "desc": "Fun Night Cup, red, big tower (played)"
+    },
+    {
+      "label": "Cup-FN26 + test bots",
+      "script": "Modes/TM_DebugMode.Script.txt",
+      "names": [
+        "S_PointsLimit",
+        "S_PointsRepartition",
+        "S_NbOfWinners",
+        "S_RoundsPerMap",
+        "S_FinishTimeout",
+        "S_WarmUpNb",
+        "S_WarmUpDuration",
+        "S_WarmUpTimeout",
+        "S_EventName",
+        "S_CompetitionImage",
+        "S_CustomUI",
+        "S_MapOrder",
+        "S_StreakMin",
+        "S_CustomTags",
+        "S_Tags",
+        "S_Names",
+        "S_RoundName",
+        "S_ShowRecords",
+        "S_MapWorldRecord",
+        "S_AutoWR",
+        "S_Lobby",
+        "S_LobbyStartAt",
+        "S_LobbyMaxMinutes",
+        "S_RestorePoints",
+        "S_RestoreLimit",
+        "S_DisableManiapubs",
+        "S_StadiumSign155",
+        "S_StadiumSign2x3",
+        "S_StadiumSign64x10",
+        "S_LobbyStartTime",
+        "S_LobbyTimeMinPlayers",
+        "S_DebugLib_RestrictUIto"
+      ],
+      "overrides": {
+        "S_EventName": "Debug test"
+      },
+      "desc": "Cup-FN26 with Nadeo's bot menu, for testing alone"
+    },
+    {
+      "label": "CompBasic-Finalist",
+      "script": "Modes/CompBasic-Finalist.Script.txt",
+      "names": [
+        "S_PointsLimit",
+        "S_PointsLimitIncrease",
+        "S_PointsLimitMaxIncrease",
+        "S_PointsRepartition",
+        "S_NbOfWinners",
+        "S_RoundsPerMap",
+        "S_FinishTimeout",
+        "S_WarmUpNb",
+        "S_WarmUpDuration",
+        "S_WarmUpTimeout",
+        "S_EventName",
+        "S_CompetitionImage",
+        "S_CustomUI",
+        "S_MapOrder",
+        "S_StreakMin",
+        "S_CustomTags",
+        "S_Tags",
+        "S_Names",
+        "S_RoundName",
+        "S_ShowRecords",
+        "S_MapWorldRecord",
+        "S_AutoWR",
+        "S_Lobby",
+        "S_LobbyStartAt",
+        "S_LobbyMaxMinutes",
+        "S_RestorePoints",
+        "S_RestoreLimit",
+        "S_SpecTabBind",
+        "S_MapPicks",
+        "S_Roster",
+        "S_LobbyStartTime",
+        "S_LobbyGraceMinutes"
+      ],
+      "overrides": {
+        "S_PointsLimit": "50",
+        "S_PointsLimitIncrease": "4",
+        "S_PointsLimitMaxIncrease": "12",
+        "S_NbOfWinners": "2"
+      },
+      "desc": "grey (as CupF): rising limit, finalist 1st = spot, finalists keep scoring; no finalist win = limit +4"
+    },
+    {
+      "label": "CompBasic-Finalist ASIA (pink / white test)",
+      "script": "Modes/CompBasic-FinalistAsia.Script.txt",
+      "names": [
+        "S_PointsLimit",
+        "S_PointsLimitIncrease",
+        "S_PointsLimitMaxIncrease",
+        "S_PointsRepartition",
+        "S_NbOfWinners",
+        "S_RoundsPerMap",
+        "S_FinishTimeout",
+        "S_WarmUpNb",
+        "S_WarmUpDuration",
+        "S_WarmUpTimeout",
+        "S_EventName",
+        "S_CompetitionImage",
+        "S_CustomUI",
+        "S_MapOrder",
+        "S_StreakMin",
+        "S_CustomTags",
+        "S_Tags",
+        "S_Names",
+        "S_RoundName",
+        "S_ShowRecords",
+        "S_MapWorldRecord",
+        "S_AutoWR",
+        "S_Lobby",
+        "S_LobbyStartAt",
+        "S_LobbyMaxMinutes",
+        "S_RestorePoints",
+        "S_RestoreLimit",
+        "S_SpecTabBind",
+        "S_MapPicks",
+        "S_Roster",
+        "S_LobbyStartTime",
+        "S_LobbyGraceMinutes"
+      ],
+      "overrides": {
+        "S_PointsLimit": "50",
+        "S_PointsLimitIncrease": "4",
+        "S_PointsLimitMaxIncrease": "12",
+        "S_NbOfWinners": "2"
+      },
+      "desc": "CompBasic-Finalist with the Asia Cup '26 colours (white rows, pink header); same rules and settings"
+    }
+  ]
+}
