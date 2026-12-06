@@ -121,7 +121,7 @@ threading.Thread(target=accept, daemon=True).start()
 # ---- fake site (mirrors lib/agentProtocol.ts)
 KEY = "lvy_" + "a1b2c3d4" * 4
 STATUS_KEYS = {"online", "mode", "script", "map", "mapUid", "mapIndex", "players", "passwordSet", "locked",
-               "specPasswordSet", "capabilities", "maps", "serverName", "matchKey", "agentVersion", "at"}
+               "specPasswordSet", "capabilities", "maps", "serverName", "matchKey", "agentVersion", "doctor", "at"}
 PLAYER_KEYS = {"login", "name", "spectator", "points"}
 CAP_KEYS = {"applyMode", "chatCommands", "filesMode", "live", "liveSetup", "joinSettings", "restart", "start", "stop"}
 CHAT_KEYS = {"at", "login", "name", "text", "kind"}
@@ -1399,6 +1399,59 @@ try:
 finally:
     A.log = _old_log
 check(logged == ["WARNING: broken thing"], "doctor: startup logs only fix-level lines as WARNING")
+
+# ---- v5.6: dedicated_cfg XML-RPC auto-read + doctor payload sanitising
+dxml = os.path.join(tmp, "dedicated_auto.txt")
+with open(dxml, "w", encoding="utf-8") as df:
+    df.write("<dedicated><authorization_levels><level><name>SuperAdmin</name><password>A&Bsecret</password></level>"
+             "</authorization_levels><system_config><xmlrpc_port>5012</xmlrpc_port></system_config></dedicated>")
+p_auto, pw_auto = A.LF.read_dedicated_xmlrpc(dxml)
+check(p_auto == 5012 and pw_auto == "A&Bsecret", "read_dedicated_xmlrpc: parses port and bare '&' in password")
+
+auto_cfg_path = os.path.join(tmp, "auto_agent.json")
+with open(auto_cfg_path, "w", encoding="utf-8") as af:
+    json.dump({"server": {"host": "127.0.0.1", "password": "CHANGE-ME"},
+               "files": {"userdata": tmp, "dedicated_cfg": "dedicated_auto.txt"}}, af)
+acfg = A.load_agent_config(auto_cfg_path)
+check(L.resolve_xmlrpc(acfg) == ("127.0.0.1", 5012, "SuperAdmin", "A&Bsecret"),
+      "resolve_xmlrpc: auto-reads port (omitted) and password (CHANGE-ME) from files.dedicated_cfg")
+
+# Re-read on next connect when dedicated_cfg password changes
+with open(dxml, "w", encoding="utf-8") as df:
+    df.write("<dedicated><authorization_levels><level><name>SuperAdmin</name><password>NewPass2</password></level>"
+             "</authorization_levels><system_config><xmlrpc_port>5013</xmlrpc_port></system_config></dedicated>")
+check(L.resolve_xmlrpc(acfg) == ("127.0.0.1", 5013, "SuperAdmin", "NewPass2"),
+      "resolve_xmlrpc: re-reads dedicated_cfg on each connect")
+
+# Explicit port & password always win
+exp_cfg_path = os.path.join(tmp, "explicit_agent.json")
+with open(exp_cfg_path, "w", encoding="utf-8") as af:
+    json.dump({"server": {"host": "127.0.0.1", "port": 5000, "password": "MyRealPassword"},
+               "files": {"userdata": tmp, "dedicated_cfg": "dedicated_auto.txt"}}, af)
+ecfg = A.load_agent_config(exp_cfg_path)
+check(L.resolve_xmlrpc(ecfg) == ("127.0.0.1", 5000, "SuperAdmin", "MyRealPassword"),
+      "resolve_xmlrpc: explicit port and password override dedicated_cfg")
+
+# Missing dedicated_cfg error never leaks secret and doctor reports fix
+miss_cfg = d_cfg(server={"host": "127.0.0.1", "port": 5000, "login": "SuperAdmin", "password": "CHANGE-ME", "port_explicit": True})
+res = d_run(miss_cfg)
+check(any(lv == "fix" and "set server.password or files.dedicated_cfg" in t for lv, t in res),
+      "doctor: CHANGE-ME without dedicated_cfg -> fix")
+res = d_run(d_cfg(server={"host": "127.0.0.1", "port": 5000, "login": "SuperAdmin", "password": "", "port_explicit": False,
+                          "dedicated_cfg": dxml}), isfile=os.path.isfile)
+check(any(lv == "ok" and "XML-RPC credentials read from" in t and "NewPass2" not in t for lv, t in res),
+      "doctor: auto-read dedicated_cfg -> ok without leaking password")
+
+# doctor_payload strips Cc and Cf BEFORE truncating, prefers fix over warn, caps at 12
+raw_text = "\u200b\x00" + "a" * 219 + "\ufeffb" + "c" * 20
+cleaned = A.sanitize_doctor_text(raw_text)
+check(len(cleaned) == 220 and cleaned == "a" * 219 + "b" and "\u200b" not in cleaned and "\ufeff" not in cleaned,
+      "sanitize_doctor_text: strips Cc and Cf before truncating to 220 chars")
+many = [("ok", "ignored")] + [("warn", "w%d" % i) for i in range(10)] + [("fix", "f%d" % i) for i in range(5)]
+dp = A.doctor_payload(many)
+check(len(dp) == 12 and [x["level"] for x in dp[:5]] == ["fix"] * 5 and dp[5]["text"] == "w0",
+      "doctor_payload: drops ok, puts fix first, caps at 12")
+check(any("doctor" in s for s in site["statuses"]), "status payload includes doctor array")
 
 httpd.shutdown()
 L.release_lock(lock)

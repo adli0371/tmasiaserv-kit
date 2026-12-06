@@ -24,6 +24,7 @@ jobs:
         working-directory: agent
         run: |
           python3 -I test_listener.py
+          python3 -I test_chat.py
           python3 -I test_agent.py
 
       - name: Check setup.sh syntax
@@ -31,9 +32,9 @@ jobs:
 
       - name: Package release zip and SHA256SUMS.txt
         run: |
-          mkdir -p dist/tmasiaserv-kit
+          mkdir -p dist/tmasiaserv-kit/configs dist/tmasiaserv-kit/data
           cp -r README.md CHANGELOG.md LICENSE .gitignore agent modes scripts templates dist/tmasiaserv-kit/
-          rm -rf dist/tmasiaserv-kit/agent/__pycache__ dist/tmasiaserv-kit/agent/agent.json dist/tmasiaserv-kit/agent/*-data
+          rm -rf dist/tmasiaserv-kit/agent/__pycache__ dist/tmasiaserv-kit/agent/agent.json dist/tmasiaserv-kit/agent/*-data dist/tmasiaserv-kit/agent/test_*.py
           (cd dist && zip -r tmasiaserv-kit.zip tmasiaserv-kit)
           (cd dist && sha256sum tmasiaserv-kit.zip > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt

@@ -103,6 +103,10 @@ try {
   if (Test-Path (Join-Path $Src $UnitTpl)) {
     Install-Atomic (Join-Path $Src $UnitTpl) (Join-Path $KitDir $UnitTpl)
   }
+  $WinBat = Join-Path "templates" "run-windows.bat"
+  if (Test-Path (Join-Path $Src $WinBat)) {
+    Install-Atomic (Join-Path $Src $WinBat) (Join-Path $KitDir $WinBat)
+  }
   if (Test-Path (Join-Path $Src "modes")) {
     New-Item -ItemType Directory -Force -Path (Join-Path $KitDir "modes") | Out-Null
     Get-ChildItem -LiteralPath (Join-Path $Src "modes") -File | ForEach-Object {
@@ -110,7 +114,7 @@ try {
     }
   }
 
-  Write-Host "Updated tmasiaserv-kit in $KitDir (agent.json and data folders were NOT modified)."
+  Write-Host "Updated tmasiaserv-kit in $KitDir (configs/, agent.json, and data folders were NOT modified)."
   Write-Host "Restart your running tmasiaserv_agent.py window or Task Scheduler task now."
 } finally {
   Remove-Item -LiteralPath $TmpDir -Recurse -Force -ErrorAction SilentlyContinue

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""TMAsiaServ agent v5.5 (tmasiaserv-kit): connects a Trackmania 2020 Dedicated Server to TMAsia Server Controller.
+"""TMAsiaServ agent v5.6 (tmasiaserv-kit): connects a Trackmania 2020 Dedicated Server to TMAsia Server Controller.
 
     python tmasiaserv_agent.py agent.json            run (reconnects forever)
     python tmasiaserv_agent.py agent.json --check    connect to the game server, POST one status to the site, print the result
@@ -30,6 +30,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -48,7 +49,11 @@ _LINK_CODE_RE = re.compile(r"\$[lLhHpP](?:\[[^\]]*\])?")
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 AGENT_VERSION = "1"            # protocol version header the site expects
-AGENT_ID = "tmasiaserv/5.5"
+AGENT_ID = "tmasiaserv/5.6"
+DOCTOR_REFRESH = 600             # refresh cached doctor items sent to site every 10 minutes
+MAX_DOCTOR_ITEMS = 12
+MAX_DOCTOR_TEXT = 220
+_DOCTOR_CACHE = {"items": [], "at": 0.0}
 EVENTS_INTERVAL = 2.5            # chat / record batches (the site allows 30 events requests a minute)
 STATUS_HEARTBEAT = 60
 STATUS_SECONDS = 5
@@ -362,7 +367,7 @@ class AgentStore(L.Store):
 
 # ---------------------------------------------------------------- status
 
-def site_status(gbx, caps=None, match_key=_UNSET):
+def site_status(gbx, caps=None, match_key=_UNSET, doctor_items=_UNSET):
     """Status in the site's shape. Only field names the site allows; passwords only as set / not set."""
     players = []
     for p in gbx.call("GetPlayerList", 200, 0, 1) or []:
@@ -372,6 +377,8 @@ def site_status(gbx, caps=None, match_key=_UNSET):
     st = {"online": True, "players": players, "capabilities": dict(caps or CAPABILITIES), "agentVersion": AGENT_ID}
     if match_key is not _UNSET:
         st["matchKey"] = match_key
+    if doctor_items is not _UNSET:
+        st["doctor"] = list(doctor_items)
 
     def ask(key, fn):
         try:
@@ -410,20 +417,21 @@ def fit_status(payload):
 
 def status_loop(cfg, store):
     """Own XML-RPC connection (never the callback socket). Posts on change, at least every heartbeat."""
-    s = cfg["server"]
     gbx = None
     last_sent, last_at, last_problem = None, 0.0, None
     while not store.stop:
+        doc_items = doctor_for_site(cfg)
         try:
             if gbx is None:
-                gbx = L.GbxRemote(s["host"], s["port"])
-                if not gbx.call("Authenticate", s["login"], s["password"]):
+                host, port, login, password = L.resolve_xmlrpc(cfg)
+                gbx = L.GbxRemote(host, port)
+                if not gbx.call("Authenticate", login, password):
                     raise RuntimeError("Authenticate refused")
                 gbx.call("SetApiVersion", L.API_VERSION)
             gbx.pending.clear()                            # no callbacks wanted on this connection
             files_probe_due(cfg)
             live_probe_due(cfg)
-            st = site_status(gbx, capabilities(cfg), match_key=store.match_key() or None)
+            st = site_status(gbx, capabilities(cfg), match_key=store.match_key() or None, doctor_items=doc_items)
         except Exception:
             if gbx is not None:
                 try:
@@ -434,10 +442,15 @@ def status_loop(cfg, store):
             files_probe_due(cfg)
             live_probe_due(cfg)
             st = {"online": False, "players": [], "capabilities": capabilities(cfg), "agentVersion": AGENT_ID,
-                  "matchKey": store.match_key() or None}
+                  "matchKey": store.match_key() or None, "doctor": doc_items}
         if not store.site.paused() and (st != last_sent or time.time() - last_at >= STATUS_HEARTBEAT):
             body = fit_status({**st, "at": ms_iso()})
             code, text, retry = store.site.post("/api/agent/status", body, MAX_STATUS_BYTES)
+            if code == 400 and "doctor" in body:
+                # Older site or unexpected doctor validation error: retry once without doctor so server stays online.
+                fallback = dict(body)
+                fallback.pop("doctor", None)
+                code, text, retry = store.site.post("/api/agent/status", fallback, MAX_STATUS_BYTES)
             if 200 <= code < 300:
                 last_sent, last_at = st, time.time()
                 if last_problem:
@@ -768,13 +781,13 @@ def run_files_command(cfg, cmd, args):
 
 def _rpc_call_batch(cfg, calls, timeout=30.0):
     """Runs one or more XML-RPC calls on a short-lived dedicated SuperAdmin connection (never the callback socket)."""
-    s = cfg["server"]
+    host, port, login, password = L.resolve_xmlrpc(cfg)
     deadline = time.monotonic() + timeout
     with _RPC_LOCK:
-        gbx = L.GbxRemote(s["host"], s["port"])
+        gbx = L.GbxRemote(host, port)
         try:
             gbx.sock.settimeout(max(1.0, deadline - time.monotonic()))
-            if not gbx.call("Authenticate", s["login"], s["password"]):
+            if not gbx.call("Authenticate", login, password):
                 raise RuntimeError("Authenticate refused")
             gbx.sock.settimeout(max(1.0, deadline - time.monotonic()))
             gbx.call("SetApiVersion", L.API_VERSION)
@@ -797,13 +810,13 @@ def _rpc_call_best_effort(cfg, calls, timeout=30.0):
     """Runs per-item XML-RPC calls (e.g. AddGuest/RemoveGuest), ignoring individual xmlrpclib.Fault replies."""
     if not calls:
         return
-    s = cfg["server"]
+    host, port, login, password = L.resolve_xmlrpc(cfg)
     deadline = time.monotonic() + timeout
     with _RPC_LOCK:
-        gbx = L.GbxRemote(s["host"], s["port"])
+        gbx = L.GbxRemote(host, port)
         try:
             gbx.sock.settimeout(max(1.0, deadline - time.monotonic()))
-            if not gbx.call("Authenticate", s["login"], s["password"]):
+            if not gbx.call("Authenticate", login, password):
                 raise RuntimeError("Authenticate refused")
             gbx.sock.settimeout(max(1.0, deadline - time.monotonic()))
             gbx.call("SetApiVersion", L.API_VERSION)
@@ -1647,10 +1660,11 @@ def run(cfg, store):
     while True:
         gbx = None
         try:
-            gbx = L.GbxRemote(cfg["server"]["host"], cfg["server"]["port"])
-            L.handshake(gbx, cfg)
+            host, port, login, password = L.resolve_xmlrpc(cfg)
+            gbx = L.GbxRemote(host, port)
+            L.handshake(gbx, cfg, login=login, password=password)
             tap = ChatTap(store, gbx, commands)
-            log("connected to %s:%s" % (cfg["server"]["host"], cfg["server"]["port"]))
+            log("connected to %s:%s" % (host, port))
             delay = cfg["reconnect_seconds"]
             for data in gbx.frames():
                 L.handle_frame(store, cfg, data)
@@ -1688,6 +1702,28 @@ def doctor(cfg, access=os.access, isfile=os.path.isfile, run=subprocess.run, pla
     def sudo_hint():
         return "run: sudo bash scripts/setup.sh %s" % name
 
+    s = cfg.get("server")
+    if isinstance(s, dict):
+        raw_pw = str(s.get("password") or "")
+        need_pw = (not raw_pw) or (raw_pw == "CHANGE-ME")
+        need_port = not s.get("port_explicit", True)
+        cfg_path = L.dedicated_cfg_path(cfg)
+        if need_pw or need_port:
+            if cfg_path:
+                if isfile(cfg_path):
+                    try:
+                        _, file_pw = LF.read_dedicated_xmlrpc(cfg_path, login=s.get("login") or "SuperAdmin")
+                        if need_pw and file_pw is None:
+                            out.append(("fix", "server.password is not set and %s has no %s password"
+                                        % (cfg_path, s.get("login") or "SuperAdmin")))
+                        else:
+                            out.append(("ok", "XML-RPC credentials read from %s" % cfg_path))
+                    except RuntimeError as e:
+                        out.append(("fix", str(e)))
+                else:
+                    out.append(("fix", "cannot read XML-RPC credentials: %s does not exist" % cfg_path))
+            elif need_pw:
+                out.append(("fix", "set server.password or files.dedicated_cfg"))
     f = cfg.get("files") or {}
     if f.get("match_settings") or f.get("dedicated_cfg"):
         for key, optional in (("match_settings", False), ("dedicated_cfg", False), ("guestlist", True), ("match_key", True)):
@@ -1762,6 +1798,37 @@ def doctor(cfg, access=os.access, isfile=os.path.isfile, run=subprocess.run, pla
     return out
 
 
+def sanitize_doctor_text(text):
+    """Strip Unicode Cc (control) and Cf (format/zero-width/bidi) chars BEFORE truncating to 220 chars."""
+    clean = "".join(ch for ch in str(text or "") if unicodedata.category(ch) not in ("Cc", "Cf")).strip()
+    return clean[:MAX_DOCTOR_TEXT]
+
+
+def doctor_payload(items):
+    """Convert doctor(cfg) tuples into site-safe [{level, text}] (warn/fix only, fix first, max 12 items)."""
+    fixes, warns = [], []
+    for level, text in (items or ()):
+        if level not in ("fix", "warn"):
+            continue
+        clean = sanitize_doctor_text(text)
+        if not clean:
+            continue
+        (fixes if level == "fix" else warns).append({"level": level, "text": clean})
+    return (fixes + warns)[:MAX_DOCTOR_ITEMS]
+
+
+def doctor_for_site(cfg, force=False):
+    now = time.monotonic()
+    if force or _DOCTOR_CACHE["at"] == 0.0 or now - _DOCTOR_CACHE["at"] >= DOCTOR_REFRESH:
+        try:
+            items = doctor(cfg)
+        except Exception:
+            items = []
+        _DOCTOR_CACHE["items"] = doctor_payload(items)
+        _DOCTOR_CACHE["at"] = now
+    return list(_DOCTOR_CACHE["items"])
+
+
 def doctor_summary(items):
     n = {"ok": 0, "warn": 0, "fix": 0}
     for level, _ in items:
@@ -1776,6 +1843,8 @@ def startup_doctor(cfg):
     except Exception as e:
         log("WARNING: doctor failed (%s)" % type(e).__name__)
         return
+    _DOCTOR_CACHE["items"] = doctor_payload(items)
+    _DOCTOR_CACHE["at"] = time.monotonic()
     for level, text in items:
         if level == "fix":
             log("WARNING: " + text)
@@ -1795,12 +1864,14 @@ def check(cfg):
     for level, text in items:
         print("  [%s] %s" % (level.upper() if level == "fix" else level, text))
     print(doctor_summary(items))
+    doc_items = doctor_payload(items)
     gbx = None
     try:
-        gbx = L.GbxRemote(cfg["server"]["host"], cfg["server"]["port"])
-        L.handshake(gbx, cfg)
+        host, port, login, password = L.resolve_xmlrpc(cfg)
+        gbx = L.GbxRemote(host, port)
+        L.handshake(gbx, cfg, login=login, password=password)
         print("server:", gbx.call("GetServerName"))
-        st = site_status(gbx, capabilities(cfg))
+        st = site_status(gbx, capabilities(cfg), doctor_items=doc_items)
         print("mode script:", st.get("script"))
         print("map:", st.get("map"))
         print("players:", len(st["players"]))
@@ -1813,8 +1884,13 @@ def check(cfg):
                 gbx.sock.close()
             except OSError:
                 pass
-    code, text, _ = Site(cfg["site"]["url"], cfg["site"]["key"]).post(
-        "/api/agent/status", fit_status({**st, "at": ms_iso()}), MAX_STATUS_BYTES)
+    body = fit_status({**st, "at": ms_iso()})
+    site = Site(cfg["site"]["url"], cfg["site"]["key"])
+    code, text, _ = site.post("/api/agent/status", body, MAX_STATUS_BYTES)
+    if code == 400 and "doctor" in body:
+        fallback = dict(body)
+        fallback.pop("doctor", None)
+        code, text, _ = site.post("/api/agent/status", fallback, MAX_STATUS_BYTES)
     print("site: HTTP %s %s" % (code, short(text) if not 200 <= code < 300 else "ok"))
     return 0 if 200 <= code < 300 else 1
 

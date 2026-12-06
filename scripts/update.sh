@@ -102,6 +102,6 @@ if [ -d "$SRC/modes" ]; then
   done
 fi
 
-echo "Updated tmasiaserv-kit in $KIT_DIR (agent.json and data folders were NOT modified)."
+echo "Updated tmasiaserv-kit in $KIT_DIR (configs/, agent.json, and data folders were NOT modified)."
 echo "Apply it with: sudo bash scripts/setup.sh <name>   (re-checks permissions, the unit and sudoers, then restarts the agent)"
 echo "or just restart: sudo systemctl restart tmasiaserv@<name>"

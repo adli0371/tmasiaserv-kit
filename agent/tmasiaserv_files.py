@@ -114,6 +114,38 @@ def _safe_xml(text):
     return re.sub(r"&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);)", "&amp;", text)
 
 
+def read_dedicated_xmlrpc(path, login="SuperAdmin"):
+    """Read (xmlrpc_port, password) for `login` from dedicated_cfg.txt (reuses _safe_xml for bare '&').
+    Raises RuntimeError with path only (never secret values) if unreadable or invalid XML."""
+    if not path:
+        raise RuntimeError("dedicated_cfg path is empty")
+    try:
+        with open(path, encoding="utf-8-sig", errors="replace") as fp:
+            raw = fp.read()
+    except OSError as e:
+        raise RuntimeError("cannot read dedicated_cfg %s (%s)" % (path, type(e).__name__)) from None
+    try:
+        root = ET.fromstring(_safe_xml(raw))
+    except ET.ParseError:
+        raise RuntimeError("cannot parse XML in dedicated_cfg %s" % path) from None
+    port = None
+    port_text = (root.findtext("system_config/xmlrpc_port") or "").strip()
+    if port_text:
+        try:
+            p = int(port_text)
+            if 1 <= p <= 65535:
+                port = p
+        except ValueError:
+            pass
+    pw = None
+    want = str(login or "SuperAdmin").strip()
+    for lvl in root.findall("authorization_levels/level"):
+        if (lvl.findtext("name") or "").strip() == want:
+            pw = lvl.findtext("password") or ""
+            break
+    return port, pw
+
+
 def _read_text(path):
     if not path:
         return ""

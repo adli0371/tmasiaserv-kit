@@ -3,7 +3,7 @@
 #
 #   sudo bash scripts/setup.sh [name] [--dry-run] [--yes] [--no-perms]
 #
-#   name         config agent/<name>.json (default: agent); the service is tmasiaserv@<name>
+#   name         config configs/<name>.json or agent/<name>.json (default: agent); the service is tmasiaserv@<name>
 #   --dry-run    print the plan and exit, change nothing (works without root)
 #   --yes        do not ask "Apply? [y/N]"
 #   --no-perms   do not touch Unix permissions / groups of your game files, only report what is missing
@@ -59,7 +59,16 @@ command -v systemctl >/dev/null 2>&1 || die "systemctl not found: this script is
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 KIT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 AGENT_DIR="$KIT_DIR/agent"
-CONF="$AGENT_DIR/$NAME.json"
+CONFIGS_DIR="$KIT_DIR/configs"
+if [ -f "$CONFIGS_DIR/$NAME.json" ]; then
+  CONF="$CONFIGS_DIR/$NAME.json"
+  CONF_IN_CONFIGS=1
+elif [ -f "$AGENT_DIR/$NAME.json" ]; then
+  CONF="$AGENT_DIR/$NAME.json"
+  CONF_IN_CONFIGS=0
+else
+  die "config not found: put your $NAME.json in $CONFIGS_DIR/$NAME.json (or $AGENT_DIR/$NAME.json) first (see the README)"
+fi
 TEMPLATE="$KIT_DIR/templates/tmasiaserv@.service"
 UNIT_DST="/etc/systemd/system/tmasiaserv@.service"
 DROPIN_DIR="/etc/systemd/system/tmasiaserv@${NAME}.service.d"
@@ -69,7 +78,6 @@ SERVICE="tmasiaserv@${NAME}"
 
 [ -f "$AGENT_DIR/tmasiaserv_agent.py" ] || die "$AGENT_DIR/tmasiaserv_agent.py not found: run this from an extracted tmasiaserv-kit"
 [ -f "$TEMPLATE" ] || die "$TEMPLATE not found"
-[ -f "$CONF" ] || die "$CONF not found: put your agent.json there first (see the README)"
 [[ "$KIT_DIR" =~ ^[A-Za-z0-9_./+-]+$ ]] || die "the kit folder path '$KIT_DIR' has characters setup.sh will not write into a systemd unit (spaces, %, quotes): move the kit to e.g. /opt/tmasiaserv-kit"
 
 TMP_DIR="$(mktemp -d)"
@@ -247,6 +255,10 @@ NEW_DROPIN="$TMP_DIR/10-setup.conf"
 {
   echo "# Written by scripts/setup.sh - re-run it to update this file; don't edit by hand."
   echo "[Service]"
+  if [ "$CONF_IN_CONFIGS" -eq 1 ]; then
+    echo "ExecStart="
+    echo "ExecStart=/usr/bin/python3 $AGENT_DIR/tmasiaserv_agent.py $CONF"
+  fi
   if [ "${#RW_PATHS[@]}" -gt 0 ]; then
     printf 'ReadWritePaths='
     sep=""
@@ -261,7 +273,7 @@ NEW_DROPIN="$TMP_DIR/10-setup.conf"
   fi
 } >"$NEW_DROPIN"
 HAS_DIRECTIVES=0
-if [ "${#RW_PATHS[@]}" -gt 0 ] || [ "$WANT_SUDO" -eq 1 ]; then
+if [ "$CONF_IN_CONFIGS" -eq 1 ] || [ "${#RW_PATHS[@]}" -gt 0 ] || [ "$WANT_SUDO" -eq 1 ]; then
   HAS_DIRECTIVES=1
 fi
 # A hand-made `systemctl edit` override sorts after 10-setup.conf, so its NoNewPrivileges= / ReadWritePaths= win.
@@ -377,6 +389,7 @@ install_sudoers() {
 }
 own_agent_dir() {
   chown -R "$AGENT_USER:$AGENT_GROUP" "$AGENT_DIR"
+  chown "$AGENT_USER:$AGENT_GROUP" "$CONF"
   chmod 600 "$CONF"
 }
 start_service() {

@@ -21,6 +21,11 @@ import urllib.error
 import urllib.request
 import xmlrpc.client as xmlrpclib
 
+try:
+    import tmasiaserv_files as _LF
+except ImportError:
+    _LF = None
+
 RETRY_SECONDS = 60            # upload retry interval (tests shorten it)
 API_VERSION = "2023-04-24"
 RESULT_NAMES = ("TMID.Cup.RoundResult", "TMID.TA.MapResult", "TMID.Duo.Result")
@@ -82,7 +87,12 @@ def log(msg):
 def load_config(path):
     with open(path, encoding="utf-8") as f:
         raw = json.load(f)
-    srv = dict({"host": "127.0.0.1", "port": 5000, "login": "SuperAdmin", "password": ""}, **raw.get("server", {}))
+    raw_srv = raw.get("server") if isinstance(raw.get("server"), dict) else {}
+    srv = dict({"host": "127.0.0.1", "port": 5000, "login": "SuperAdmin", "password": "", "dedicated_cfg": ""}, **raw_srv)
+    if srv.get("port") is None:
+        srv["port"] = 5000
+    srv["port_explicit"] = "port" in raw_srv and raw_srv.get("port") is not None
+    srv["dedicated_cfg"] = str(srv.get("dedicated_cfg") or "").strip()
     up = dict({"url": "", "token": "", "match_key": "", "match_key_file": "", "status": False,
                "status_seconds": 5}, **raw.get("upload", {}))
     raw_prefix = raw.get("prefix")
@@ -96,6 +106,39 @@ def load_config(path):
             "utc_offset_hours": float(raw.get("utc_offset_hours", 0)),
             "reconnect_seconds": float(raw.get("reconnect_seconds", 5)),
             "upload": up, "prefix": prefix}
+
+
+def dedicated_cfg_path(cfg):
+    s = cfg.get("server") or {}
+    p = str(s.get("dedicated_cfg") or "").strip()
+    if p:
+        return p
+    f = cfg.get("files") or {}
+    return str(f.get("dedicated_cfg") or "").strip()
+
+
+def resolve_xmlrpc(cfg):
+    """Return (host, port, login, password), reading port/password from dedicated_cfg.txt on each connect when needed.
+    Password auto-reads when omitted, empty or 'CHANGE-ME'; port auto-reads only when omitted in raw JSON."""
+    s = cfg["server"]
+    host = s["host"]
+    port = int(s.get("port") or 5000)
+    login = str(s.get("login") or "SuperAdmin")
+    raw_pw = str(s.get("password") or "")
+    need_pw = (not raw_pw) or (raw_pw == "CHANGE-ME")
+    need_port = not s.get("port_explicit", True)
+    cfg_path = dedicated_cfg_path(cfg)
+    if (need_pw or need_port) and cfg_path:
+        if _LF is None:
+            raise RuntimeError("tmasiaserv_files is required to read dedicated_cfg %s" % cfg_path)
+        file_port, file_pw = _LF.read_dedicated_xmlrpc(cfg_path, login=login)
+        if need_port and file_port is not None:
+            port = file_port
+        if need_pw:
+            if file_pw is None:
+                raise RuntimeError("no %s level in dedicated_cfg %s" % (login, cfg_path))
+            raw_pw = file_pw
+    return host, port, login, raw_pw
 
 
 # ---------------------------------------------------------------- GBXRemote 2 transport
@@ -163,9 +206,10 @@ class GbxRemote:
                 yield data
 
 
-def handshake(gbx, cfg):
-    s = cfg["server"]
-    if not gbx.call("Authenticate", s["login"], s["password"]):
+def handshake(gbx, cfg, login=None, password=None):
+    if login is None or password is None:
+        _, _, login, password = resolve_xmlrpc(cfg)
+    if not gbx.call("Authenticate", login, password):
         raise RuntimeError("Authenticate refused")
     gbx.call("SetApiVersion", API_VERSION)
     gbx.call("EnableCallbacks", True)
@@ -440,12 +484,12 @@ def status_loop(cfg, store):
     url = status_url(cfg)
     gbx = None
     last_sent, last_at, last_problem = None, 0.0, None
-    s = cfg["server"]
     while not store.stop:
         try:
             if gbx is None:
-                gbx = GbxRemote(s["host"], s["port"])
-                if not gbx.call("Authenticate", s["login"], s["password"]):
+                host, port, login, password = resolve_xmlrpc(cfg)
+                gbx = GbxRemote(host, port)
+                if not gbx.call("Authenticate", login, password):
                     raise RuntimeError("Authenticate refused")
                 gbx.call("SetApiVersion", API_VERSION)
             gbx.pending.clear()                         # no callbacks wanted on this connection
@@ -478,8 +522,9 @@ def status_loop(cfg, store):
 def check(cfg):
     gbx = None
     try:
-        gbx = GbxRemote(cfg["server"]["host"], cfg["server"]["port"])
-        handshake(gbx, cfg)
+        host, port, login, password = resolve_xmlrpc(cfg)
+        gbx = GbxRemote(host, port)
+        handshake(gbx, cfg, login=login, password=password)
         info = gbx.call("GetServerName"), gbx.call("GetScriptName"), gbx.call("GetCurrentMapInfo")
         script = info[1].get("CurrentValue", info[1]) if isinstance(info[1], dict) else info[1]
         print("server:", info[0])
@@ -502,9 +547,10 @@ def run(cfg, store):
     while True:
         gbx = None
         try:
-            gbx = GbxRemote(cfg["server"]["host"], cfg["server"]["port"])
-            handshake(gbx, cfg)
-            log("connected to %s:%s" % (cfg["server"]["host"], cfg["server"]["port"]))
+            host, port, login, password = resolve_xmlrpc(cfg)
+            gbx = GbxRemote(host, port)
+            handshake(gbx, cfg, login=login, password=password)
+            log("connected to %s:%s" % (host, port))
             delay = cfg["reconnect_seconds"]
             for data in gbx.frames():
                 handle_frame(store, cfg, data)

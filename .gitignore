@@ -1,6 +1,8 @@
 agent/agent.json
 agent/*.json
 !agent/agent.example.json
+configs/*.json
+data/
 agent/*-data/
 agent/*.lock
 tmasiaserv-data/

@@ -13,6 +13,8 @@ Standalone Python agent, round listener, and updater kit for connecting any **Tr
 
 | Path | Purpose |
 | --- | --- |
+| `configs/` | Your server config file(s), e.g. `configs/agent.json` (existing `agent/<name>.json` installs still work) |
+| `data/` | Recommended location for per-server runtime data (`out_dir`, e.g. `../data/agent`) |
 | `agent/tmasiaserv_agent.py` | Main agent: live status, chat, round uploads, and remote match/player controls |
 | `agent/tmasiaserv_listener.py` | Core GBXRemote 2 XML-RPC listener and local JSONL/CSV recorder |
 | `agent/tmasiaserv_chat.py` | Optional in-game chat commands for your admins (off by default) |
@@ -43,23 +45,23 @@ Download and extract the latest `tmasiaserv-kit.zip` from the [Releases](https:/
 - **Linux recommended path:** `/opt/tmasiaserv-kit`
 - **Windows recommended path:** `C:\tmasiaserv-kit` (or next to your Trackmania Dedicated Server folder)
 
-### 2. Configure `agent/agent.json`
+### 2. Configure `configs/agent.json`
 
 1. In **TMAsia Server Controller**, add your server and click **Download `agent.json`**.
-2. Save it to `tmasiaserv-kit/agent/agent.json`.
-3. Open `agent.json` and replace `CHANGE-ME` with your dedicated server's `SuperAdmin` XML-RPC password from `dedicated_cfg.txt` (and change `port` if your XML-RPC port is not `5000`). Keep `host` set to `127.0.0.1`.
+2. Save it to `tmasiaserv-kit/configs/agent.json` (existing `agent/agent.json` installs continue to work unchanged).
+3. Open `agent.json` and replace `CHANGE-ME` with your dedicated server's `SuperAdmin` XML-RPC password from `dedicated_cfg.txt` (and change `port` if your XML-RPC port is not `5000`). **Tip (v5.6+):** if you configure `"files": { "dedicated_cfg": ... }` (or `"server": { "dedicated_cfg": ... }`), you can leave `password` omitted/`CHANGE-ME` and omit `port` — the agent reads both straight from `dedicated_cfg.txt` on every connect. Keep `host` set to `127.0.0.1`.
 4. *(Optional, for Race Control & round recording)* Copy any `.Script.txt` files from `modes/` into your dedicated server's `UserData/Scripts/Modes/TrackMania/` folder.
 
 ### 3. Test the Connection
 
 ```bash
-python3 agent/tmasiaserv_agent.py agent/agent.json --check
+python3 agent/tmasiaserv_agent.py configs/agent.json --check
 ```
-*(On Windows: `py -3 agent\tmasiaserv_agent.py agent\agent.json --check`)*
+*(On Windows: `py -3 agent\tmasiaserv_agent.py configs\agent.json --check`)*
 
 You should see your server name, current map, `match controls (live): on`, and `site: HTTP 200 ok`.
 
-`--check` also runs a **doctor**: a list of `[ok]`, `[warn]` and `[FIX]` lines for your config (files the agent must write, the sudo rule for `service`, `chat_admins`, a double upload path) and a one-line summary. Warnings never change the exit code. The running agent logs each `[FIX]` line as `WARNING:` at start, so `journalctl -u tmasiaserv@agent` shows what is wrong inside systemd's sandbox.
+`--check` also runs a **doctor**: a list of `[ok]`, `[warn]` and `[FIX]` lines for your config (XML-RPC credentials, files the agent must write, the sudo rule for `service`, `chat_admins`, a double upload path) and a one-line summary. Warnings never change the exit code. The running agent logs each `[FIX]` line as `WARNING:` at start and reports warnings/fixes to **TMAsia Server Controller** (visible to server admins only) so you can spot setup problems without SSH.
 
 ### 4. Run It
 
@@ -68,21 +70,21 @@ You should see your server name, current map, `match controls (live): on`, and `
 - **Background / auto-start on boot:** Create a Windows Task Scheduler task running `templates\run-windows.bat` with argument `--no-pause`.
 
 #### Linux (`systemd`)
-Extract the kit to `/opt/tmasiaserv-kit`, put your `agent.json` in `agent/`, then one command does the rest:
+Extract the kit to `/opt/tmasiaserv-kit`, put your `agent.json` in `configs/` (or `agent/`), then one command does the rest:
 
 ```bash
 sudo bash scripts/setup.sh agent --dry-run   # preview: prints every change it would make, changes nothing
 sudo bash scripts/setup.sh agent             # shows the same plan, asks "Apply? [y/N]", then does it
 ```
 
-`agent` is the config name (`agent/agent.json`); use `server1` for `agent/server1.json` (service `tmasiaserv@server1`). It is safe to re-run after you edit `agent.json`. It creates the `tmasiaserv` user, installs the systemd unit, writes a drop-in with the folders the agent may write (`ReadWritePaths=`) and, if you use `service`, `NoNewPrivileges=false` plus a sudoers rule for that one unit, gives the agent user write access to the game files you listed in `files` (group write on exactly those files and folders; it never chowns game files), locks down `agent.json` (`chmod 600`), enables and restarts the service and runs `--check`. Options: `--yes` (no question), `--no-perms` (only report missing permissions, change nothing). It never touches firewall settings or your game server's own units.
+`agent` is the config name (`configs/agent.json`, falling back to `agent/agent.json`); use `server1` for `configs/server1.json` (service `tmasiaserv@server1`). It is safe to re-run after you edit `agent.json`. It creates the `tmasiaserv` user, installs the systemd unit, writes a drop-in with the folders the agent may write (`ReadWritePaths=`) and, if you use `service`, `NoNewPrivileges=false` plus a sudoers rule for that one unit, gives the agent user write access to the game files you listed in `files` (group write on exactly those files and folders; it never chowns game files), locks down `agent.json` (`chmod 600`), enables and restarts the service and runs `--check`. Options: `--yes` (no question), `--no-perms` (only report missing permissions, change nothing). It never touches firewall settings or your game server's own units.
 
 Check logs anytime with:
 ```bash
 sudo journalctl -u tmasiaserv@agent -f
 ```
 
-*(Running multiple Trackmania servers on one Linux box? Name configs `agent/server1.json`, `agent/server2.json` with separate `out_dir` paths and run `setup.sh server1`, `setup.sh server2`.)*
+*(Running multiple Trackmania servers on one Linux box? Name configs `configs/server1.json`, `configs/server2.json` with separate `out_dir` paths such as `../data/server1`, `../data/server2` and run `setup.sh server1`, `setup.sh server2`.)*
 
 <details>
 <summary>Manual setup (what setup.sh does, step by step)</summary>
@@ -192,9 +194,10 @@ The updaters also install `scripts/setup.sh` and the unit template, but never re
 
 - Never share `agent.json` or commit it to git — it contains your Trackmania `SuperAdmin` password and your `tmasiaserv_...` server key.
 - Keep Trackmania's XML-RPC port bound to `127.0.0.1` (XML-RPC is plaintext; never expose port `5000` to the public internet).
-- Run the offline self-tests (no Trackmania server or internet needed):
+- Run the offline self-tests from a git clone (test files are excluded from the release zip; no Trackmania server or internet needed):
   ```bash
   python3 -I agent/test_listener.py
+  python3 -I agent/test_chat.py
   python3 -I agent/test_agent.py
   ```
 
