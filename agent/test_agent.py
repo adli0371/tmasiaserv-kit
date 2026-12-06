@@ -1447,6 +1447,9 @@ raw_text = "\u200b\x00" + "a" * 219 + "\ufeffb" + "c" * 20
 cleaned = A.sanitize_doctor_text(raw_text)
 check(len(cleaned) == 220 and cleaned == "a" * 219 + "b" and "\u200b" not in cleaned and "\ufeff" not in cleaned,
       "sanitize_doctor_text: strips Cc and Cf before truncating to 220 chars")
+astral = A.sanitize_doctor_text("a" * 219 + "\U0001f680" + "z")
+check(len(astral.encode("utf-16-le")) // 2 <= 220 and astral == "a" * 219,
+      "sanitize_doctor_text: caps UTF-16 code units at 220 for astral chars")
 many = [("ok", "ignored")] + [("warn", "w%d" % i) for i in range(10)] + [("fix", "f%d" % i) for i in range(5)]
 dp = A.doctor_payload(many)
 check(len(dp) == 12 and [x["level"] for x in dp[:5]] == ["fix"] * 5 and dp[5]["text"] == "w0",

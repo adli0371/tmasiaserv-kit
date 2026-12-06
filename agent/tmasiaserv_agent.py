@@ -1799,9 +1799,16 @@ def doctor(cfg, access=os.access, isfile=os.path.isfile, run=subprocess.run, pla
 
 
 def sanitize_doctor_text(text):
-    """Strip Unicode Cc (control) and Cf (format/zero-width/bidi) chars BEFORE truncating to 220 chars."""
+    """Strip Unicode Cc (control) and Cf (format/zero-width/bidi) chars BEFORE truncating to 220 UTF-16 code units."""
     clean = "".join(ch for ch in str(text or "") if unicodedata.category(ch) not in ("Cc", "Cf")).strip()
-    return clean[:MAX_DOCTOR_TEXT]
+    out, units = [], 0
+    for ch in clean:
+        u = 2 if ord(ch) > 0xFFFF else 1
+        if units + u > MAX_DOCTOR_TEXT:
+            break
+        out.append(ch)
+        units += u
+    return "".join(out)
 
 
 def doctor_payload(items):

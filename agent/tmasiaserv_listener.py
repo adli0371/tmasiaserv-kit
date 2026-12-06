@@ -105,15 +105,19 @@ def load_config(path):
     return {"server": srv, "name": raw.get("name") or "server", "out_dir": raw.get("out_dir", "./tmasiaserv-data"),
             "utc_offset_hours": float(raw.get("utc_offset_hours", 0)),
             "reconnect_seconds": float(raw.get("reconnect_seconds", 5)),
-            "upload": up, "prefix": prefix}
+            "upload": up, "prefix": prefix, "config_path": os.path.abspath(path)}
 
 
 def dedicated_cfg_path(cfg):
     s = cfg.get("server") or {}
+    f = cfg.get("files") or {}
     p = str(s.get("dedicated_cfg") or "").strip()
     if p:
+        if not os.path.isabs(p):
+            base = str(f.get("userdata") or "").strip() or os.path.dirname(str(cfg.get("config_path") or ""))
+            if base:
+                p = os.path.join(base, p)
         return p
-    f = cfg.get("files") or {}
     return str(f.get("dedicated_cfg") or "").strip()
 
 

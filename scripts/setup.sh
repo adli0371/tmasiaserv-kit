@@ -63,6 +63,9 @@ CONFIGS_DIR="$KIT_DIR/configs"
 if [ -f "$CONFIGS_DIR/$NAME.json" ]; then
   CONF="$CONFIGS_DIR/$NAME.json"
   CONF_IN_CONFIGS=1
+  if [ -f "$AGENT_DIR/$NAME.json" ]; then
+    echo "Note: found both $CONFIGS_DIR/$NAME.json and $AGENT_DIR/$NAME.json; using $CONF"
+  fi
 elif [ -f "$AGENT_DIR/$NAME.json" ]; then
   CONF="$AGENT_DIR/$NAME.json"
   CONF_IN_CONFIGS=0
