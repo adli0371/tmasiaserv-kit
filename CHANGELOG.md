@@ -1,6 +1,6 @@
 # Changelog
 
-## v5.5.0 (unreleased)
+## v5.5.0 (2026-12-06)
 - **`--check` is now a doctor.** After the usual lines it prints `[ok]` / `[warn]` / `[FIX]` lines and a summary: the `files` block (files exist, are writable and so are their folders, `modes_spec.json` present), the `service` block (`sudo -n -l` probe that the agent may restart the unit without a password, `/usr/bin/systemctl` present), `chat_commands` with an empty `chat_admins`, an `upload` block next to `site` (rounds sent twice), and `live_controls` off. Warnings do not change the exit code. At start the agent logs each `[FIX]` line once as `WARNING:` so it shows in `journalctl` inside systemd's sandbox.
 - **New `scripts/setup.sh` (Linux): `sudo bash scripts/setup.sh [name] [--dry-run] [--yes] [--no-perms]`.** Creates the agent user, installs the unit, writes a drop-in (`ReadWritePaths=`, `NoNewPrivileges=false` for `service`), grants group write on exactly the files and folders in `files`, writes a visudo-checked sudoers rule for `service.unit`, locks `agent.json`, enables and restarts the service and runs `--check`. Prints the plan first, asks before applying, idempotent.
 - The updaters install `scripts/setup.sh` and `templates/tmasiaserv@.service` (they never replace themselves).
