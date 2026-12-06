@@ -1,5 +1,8 @@
 # Changelog
 
+## v5.4.1 (2026-12-06)
+- Sync with the reference agent: `S_TAStartTime` is now really cleared per match; chat `/points` accepts a negative winner place and `/start` picks the running mode's start-time setting (both were listed under v5.4.0 but missing from the code); the agent sends `LVY.Lobby.Start` / `LVY.Points.Set` (the `TMID.*` names are being retired from the modes).
+
 ## v5.4.0 (2026-12-04)
 - Added optional **direct files mode** (`"files"` block in `agent.json`, new `agent/tmasiaserv_files.py` + `agent/modes_spec.json`): `read_setup`, `preview_setup`, `apply_setup` and `apply_mode` run on the server's own files with no local panel. Atomic writes, backups, safe join-password edits that never touch admin / master passwords. Reports the `filesMode`, `applyMode` and `joinSettings` capabilities.
 - Audit fixes in the files mode: the guest-list filename is read and patched in `<system_config>` (not `<server_options>`), self-closing tags (`<password/>`, `<guestlist_filename/>`) are handled, `"` is escaped in MatchSettings attributes, an empty `S_PointsRepartition` is omitted, a non-empty `rev` is required, `.tmp` files and `setup-backups/` get private permissions, files are read as `utf-8-sig`, map paths are validated (`realpath` + `.map.gbx`), the map list is capped at 500, and the match key falls back to `upload.match_key_file`.
