@@ -1671,7 +1671,8 @@ def run(cfg, store):
 
 # ---------------------------------------------------------------- main
 
-def doctor(cfg, access=os.access, isfile=os.path.isfile, run=subprocess.run, platform=sys.platform):
+def doctor(cfg, access=os.access, isfile=os.path.isfile, run=subprocess.run, platform=sys.platform,
+           isdir=os.path.isdir):
     """Setup self-check. Returns [(level, text)], level = "ok" / "warn" / "fix".
     "fix" = something the config asks for cannot work yet; "warn" = worth a look. Never raises, prints nothing,
     never includes a password, key or URL. Pure: the OS probes are injected so tests can fake them."""
@@ -1683,6 +1684,9 @@ def doctor(cfg, access=os.access, isfile=os.path.isfile, run=subprocess.run, pla
         if linux:
             return "run: sudo bash scripts/setup.sh %s" % name
         return "the agent's user needs write access"
+
+    def sudo_hint():
+        return "run: sudo bash scripts/setup.sh %s" % name
 
     f = cfg.get("files") or {}
     if f.get("match_settings") or f.get("dedicated_cfg"):
@@ -1707,6 +1711,15 @@ def doctor(cfg, access=os.access, isfile=os.path.isfile, run=subprocess.run, pla
                 out.append(("ok", "files.%s will be created in %s (writable)" % (key, folder)))
             else:
                 out.append(("fix", "files.%s %s: the folder is not writable; %s" % (key, folder, hint())))
+        mroot = str(f.get("maps_root") or "")
+        mfolder = str(f.get("maps_folder") or "").strip().strip("/\\")
+        mconv = "maps_root = the server's Maps folder, maps_folder = the subfolder inside it"
+        if mroot:
+            if not isdir(mroot) or not access(mroot, os.R_OK):
+                out.append(("warn", "files.maps_root %s does not exist or is not readable (%s): map lists and validation will fail"
+                            % (mroot, mconv)))
+            elif mfolder and not isdir(os.path.join(mroot, mfolder)):
+                out.append(("warn", "files.maps_folder %r is not a folder inside maps_root %s (%s)" % (mfolder, mroot, mconv)))
         spec = f.get("modes_spec") or ""
         if not spec or not isfile(spec):
             out.append(("fix", "modes_spec.json is missing (%s): files mode is off; run the updater or copy it next to the agent"
@@ -1723,17 +1736,21 @@ def doctor(cfg, access=os.access, isfile=os.path.isfile, run=subprocess.run, pla
         elif not isfile("/usr/bin/systemctl"):
             out.append(("warn", "/usr/bin/systemctl does not exist: the service block cannot work here"))
         else:
-            try:
-                r = run(["sudo", "-n", "-l", "/usr/bin/systemctl", "restart", unit],
-                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5)
-                code = getattr(r, "returncode", 1)
-            except Exception:
-                code = 1
-            if code == 0:
-                out.append(("ok", "service: sudo may restart %s without a password" % unit))
+            missing = []
+            for action in ("start", "stop", "restart"):
+                try:
+                    r = run(["sudo", "-n", "-l", "/usr/bin/systemctl", action, unit],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5)
+                    code = getattr(r, "returncode", 1)
+                except Exception:
+                    code = 1
+                if code != 0:
+                    missing.append(action)
+            if not missing:
+                out.append(("ok", "service: sudo may start, stop and restart %s without a password" % unit))
             else:
-                out.append(("fix", "sudo can't run systemctl restart %s without a password (sudoers rule missing, or "
-                            "NoNewPrivileges=true in the agent's unit); run: sudo bash scripts/setup.sh %s" % (unit, name)))
+                out.append(("fix", "sudo can't run systemctl %s %s without a password (sudoers rule missing or partial, or "
+                            "NoNewPrivileges=true in the agent's unit); %s" % ("/".join(missing), unit, sudo_hint())))
     if cfg.get("chat_commands") and not cfg.get("chat_admins"):
         out.append(("warn", "nobody can use admin commands: add your login to chat_admins"))
     up = cfg.get("upload") or {}

@@ -523,6 +523,10 @@ def _write_atomic(path, text, mode=0o600):
     full = os.path.abspath(path)
     os.makedirs(os.path.dirname(full), exist_ok=True)
     tmp = full + ".tmp"
+    try:
+        old_st = os.stat(full)
+    except OSError:
+        old_st = None
     # Create with restrictive mode first so secrets in dedicated_cfg are never briefly world-readable
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
     fd = os.open(tmp, flags, mode & 0o600)
@@ -537,11 +541,26 @@ def _write_atomic(path, text, mode=0o600):
         except OSError:
             pass
         raise
+    # Keep the target's group (the game user reads the file through it); chown can clear mode bits, so chmod after
+    if old_st is not None and hasattr(os, "chown") and os.name != "nt":
+        try:
+            os.chown(tmp, -1, old_st.st_gid)
+        except OSError:
+            pass
     try:
         os.chmod(tmp, mode)
     except OSError:
         pass
     os.replace(tmp, full)
+
+
+def _keep_mode(path, default, mask=0o777):
+    """Mode for a rewrite: the existing file's permission bits & mask (so a group-readable file stays readable by
+    the game user); `default` when the file doesn't exist yet."""
+    try:
+        return os.stat(path).st_mode & mask
+    except OSError:
+        return default
 
 
 def _unique_backup_dir(base, stamp):
@@ -586,17 +605,18 @@ def apply_setup(cfg, plan, rev, action, passwords=None, power_fn=None):
     written = []
     st = res["st"]
     if res["new_ms"] != st["ms"]["raw"]:
-        _write_atomic(fcfg["match_settings"], res["new_ms"], mode=0o664)
+        _write_atomic(fcfg["match_settings"], res["new_ms"], mode=_keep_mode(fcfg["match_settings"], 0o664))
         written.append(os.path.basename(fcfg["match_settings"]))
     if fcfg.get("guestlist") and res["new_guest"] != st["guest_raw"]:
-        _write_atomic(fcfg["guestlist"], res["new_guest"], mode=0o664)
+        _write_atomic(fcfg["guestlist"], res["new_guest"], mode=_keep_mode(fcfg["guestlist"], 0o664, 0o770))
         written.append(os.path.basename(fcfg["guestlist"]))
     if res["new_cfg"] != st["cf"]["raw"]:
-        cfg_mode = os.stat(fcfg["dedicated_cfg"]).st_mode & 0o777
+        cfg_mode = _keep_mode(fcfg["dedicated_cfg"], 0o600, 0o770)  # never world-readable (join password inside)
         _write_atomic(fcfg["dedicated_cfg"], res["new_cfg"], mode=cfg_mode)
         written.append(os.path.basename(fcfg["dedicated_cfg"]))
     if fcfg.get("match_key") and res["match_key"] != st["match_key"]:
-        _write_atomic(fcfg["match_key"], (res["match_key"] + "\n") if res["match_key"] else "", mode=0o664)
+        _write_atomic(fcfg["match_key"], (res["match_key"] + "\n") if res["match_key"] else "",
+                      mode=_keep_mode(fcfg["match_key"], 0o664))
         written.append("match_key.txt")
 
     state = "saved"

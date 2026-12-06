@@ -303,8 +303,12 @@ fi
 if [ "$IS_ROOT" -eq 1 ]; then
   for p in ${WRITE_FILES[@]+"${WRITE_FILES[@]}"} ${WRITE_DIRS[@]+"${WRITE_DIRS[@]}"}; do
     writable=0
-    if [ "$USER_EXISTS" -eq 1 ] && as_user test -w "$p" 2>/dev/null; then
+    # The agent reads these files too (and needs to traverse the folders), not only write them.
+    if [ "$USER_EXISTS" -eq 1 ] && as_user test -r "$p" 2>/dev/null && as_user test -w "$p" 2>/dev/null; then
       writable=1
+      if [ -d "$p" ] && ! as_user test -x "$p" 2>/dev/null; then
+        writable=0
+      fi
     fi
     [ "$writable" -eq 1 ] && continue
     if [ "$NOPERMS" -eq 1 ]; then
@@ -343,7 +347,7 @@ remove_dropin() {
   rmdir "$DROPIN_DIR" 2>/dev/null || true
 }
 fix_perms() {
-  local g groups_csv=""
+  local g p groups_csv=""
   for g in "${PERM_GROUPS[@]}"; do
     if ! id -nG "$AGENT_USER" | tr ' ' '\n' | grep -qxF -- "$g"; then
       groups_csv="${groups_csv:+$groups_csv,}$g"
@@ -352,7 +356,19 @@ fix_perms() {
   if [ -n "$groups_csv" ]; then
     usermod -aG "$groups_csv" "$AGENT_USER"
   fi
-  chmod g+w -- "${PERM_PATHS[@]}"
+  # Files: group read + write (after the agent saves one it owns it, so the game user reads it through the group:
+  # g+w alone would turn a 0600 dedicated_cfg into 0620 and lock the game server out). Folders: group rwx + setgid,
+  # so files created there later inherit the group.
+  for p in "${PERM_PATHS[@]}"; do
+    if [ -d "$p" ]; then
+      chmod g+rwxs -- "$p"
+    else
+      chmod g+rw -- "$p"
+    fi
+  done
+}
+remove_sudoers() {
+  rm -f "$SUDOERS"
 }
 install_sudoers() {
   command -v visudo >/dev/null 2>&1 || die "visudo not found: refusing to write a sudoers file without checking it"
@@ -393,12 +409,14 @@ elif [ -f "$DROPIN" ]; then
   add_step "remove the stale drop-in $DROPIN (nothing to set any more)" remove_dropin
 fi
 if [ "${#PERM_PATHS[@]}" -gt 0 ]; then
-  add_step "let '$AGENT_USER' write the game files: add it to group(s) ${PERM_GROUPS[*]}, chmod g+w on: ${PERM_PATHS[*]}" fix_perms
+  add_step "let '$AGENT_USER' write the game files: add it to group(s) ${PERM_GROUPS[*]}, chmod g+rw on the files and g+rwxs on the folders: ${PERM_PATHS[*]} (setgid: new files inherit the group)" fix_perms
 fi
 if [ "$WANT_SUDO" -eq 1 ]; then
   if [ ! -f "$SUDOERS" ] || ! cmp -s "$NEW_SUDOERS" "$SUDOERS"; then
     add_step "write $SUDOERS (visudo-checked): '$AGENT_USER' may only start / stop / restart '$UNIT' with sudo" install_sudoers
   fi
+elif [ -f "$SUDOERS" ]; then
+  add_step "remove the stale sudoers rule $SUDOERS (no service.unit or sudo is off: nothing needs it any more)" remove_sudoers
 fi
 add_step "chown -R $AGENT_USER:$AGENT_GROUP $AGENT_DIR and chmod 600 $CONF" own_agent_dir
 add_step "systemctl daemon-reload, enable and restart $SERVICE" start_service

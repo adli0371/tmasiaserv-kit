@@ -1228,6 +1228,51 @@ import shutil as _shutil
 _shutil.rmtree(froot, ignore_errors=True)
 
 
+# ---- _write_atomic keeps the target's group and permission bits
+print("files: atomic write keeps group and mode")
+_wd = tempfile.mkdtemp()
+_wp = os.path.join(_wd, "ms.txt")
+open(_wp, "w").write("old")
+_posix = hasattr(os, "chown") and os.name != "nt"
+if _posix:
+    os.chmod(_wp, 0o660)
+    _gids = os.getgroups() or [os.getgid()]
+    _other = [g for g in _gids if g != os.stat(_wp).st_gid]
+    if _other:
+        os.chown(_wp, -1, _other[0])
+    _gid0 = os.stat(_wp).st_gid
+    A.LF._write_atomic(_wp, "new", mode=A.LF._keep_mode(_wp, 0o664))
+    _st = os.stat(_wp)
+    check(open(_wp).read() == "new" and _st.st_gid == _gid0 and (_st.st_mode & 0o777) == 0o660,
+          "write_atomic: existing file keeps its group (%s) and its 660 bits" % ("another group" if _other else "only group available"))
+    check(not os.path.exists(_wp + ".tmp"), "write_atomic: no .tmp left behind")
+    os.chmod(_wp, 0o644)
+    check(A.LF._keep_mode(_wp, 0o600, 0o770) == 0o640, "keep_mode: mask 0o770 never keeps world bits (dedicated_cfg / guest list)")
+    check(A.LF._keep_mode(_wp, 0o664) == 0o644, "keep_mode: MatchSettings keep their original bits")
+    # chown refused (not allowed to change the group): the write still succeeds with the mode applied
+    _real_chown = os.chown
+    def _no_chown(*a, **k):
+        raise PermissionError("no")
+    os.chown = _no_chown
+    try:
+        os.chmod(_wp, 0o640)
+        A.LF._write_atomic(_wp, "third", mode=0o640)
+    finally:
+        os.chown = _real_chown
+    check(open(_wp).read() == "third" and (os.stat(_wp).st_mode & 0o777) == 0o640,
+          "write_atomic: chown refused is ignored, write + mode still done")
+    os.chmod(_wp, 0o600)
+    A.LF._write_atomic(_wp, "fourth", mode=A.LF._keep_mode(_wp, 0o600, 0o770))
+    check((os.stat(_wp).st_mode & 0o777) == 0o600, "write_atomic: 600 stays 600")
+else:
+    print("  (skipped: no os.chown on this platform)")
+_np = os.path.join(_wd, "fresh.txt")
+A.LF._write_atomic(_np, "x", mode=A.LF._keep_mode(_np, 0o600, 0o770))
+check(open(_np).read() == "x" and A.LF._keep_mode(os.path.join(_wd, "nope"), 0o664) == 0o664,
+      "write_atomic / keep_mode: new file gets the default")
+_shutil2 = __import__("shutil")
+_shutil2.rmtree(_wd, ignore_errors=True)
+
 # ---- doctor (setup self-check, pure with faked OS probes)
 print("doctor")
 D_FILES = {"match_settings": "/ud/Maps/MatchSettings/mine.txt", "dedicated_cfg": "/ud/Config/mine_cfg.txt",
@@ -1250,6 +1295,7 @@ def d_cfg(**kw):
 def d_run(items, **kw):
     kw.setdefault("access", lambda p, m: True)
     kw.setdefault("isfile", lambda p: True)
+    kw.setdefault("isdir", lambda p: True)
     kw.setdefault("run", lambda *a, **k: _R(0))
     kw.setdefault("platform", "linux")
     return A.doctor(items, **kw)
@@ -1286,12 +1332,20 @@ check(res[-1][0] == "fix" and "modes_spec.json is missing" in res[-1][1], "docto
 svc = {"unit": "trackmania-comp@mine", "sudo": True}
 calls = []
 res = d_run(d_cfg(service=svc), run=lambda argv, **k: (calls.append((argv, k)), _R(0))[1])
-check(res == [("ok", "service: sudo may restart trackmania-comp@mine without a password")]
-      and calls[0][0] == ["sudo", "-n", "-l", "/usr/bin/systemctl", "restart", "trackmania-comp@mine"]
-      and calls[0][1]["timeout"] == 5, "doctor: sudo probe uses sudo -n -l with a 5 s timeout")
+check(res == [("ok", "service: sudo may start, stop and restart trackmania-comp@mine without a password")]
+      and [c[0] for c in calls] == [["sudo", "-n", "-l", "/usr/bin/systemctl", a, "trackmania-comp@mine"]
+                                    for a in ("start", "stop", "restart")]
+      and all(c[1]["timeout"] == 5 for c in calls), "doctor: sudo probe uses sudo -n -l for start, stop and restart (5 s timeout)")
 res = d_run(d_cfg(service=svc), run=lambda *a, **k: _R(1))
-check(res[0][0] == "fix" and "NoNewPrivileges=true" in res[0][1] and "scripts/setup.sh mine" in res[0][1],
-      "doctor: sudo refused -> fix")
+check(res[0][0] == "fix" and "NoNewPrivileges=true" in res[0][1] and "start/stop/restart trackmania-comp@mine" in res[0][1]
+      and "scripts/setup.sh mine" in res[0][1],
+      "doctor: sudo refused -> one fix line naming every missing action")
+res = d_run(d_cfg(service=svc), run=lambda argv, **k: _R(0 if argv[4] == "restart" else 1))
+check(len(res) == 1 and res[0][0] == "fix" and "systemctl start/stop trackmania-comp@mine" in res[0][1],
+      "doctor: partial sudoers rule (restart only) -> fix naming start/stop")
+res = d_run(d_cfg(service=svc), run=lambda argv, **k: _R(1 if argv[4] == "stop" else 0))
+check(len(res) == 1 and res[0][0] == "fix" and "systemctl stop trackmania-comp@mine" in res[0][1]
+      and "systemctl start" not in res[0][1], "doctor: only stop missing -> fix names stop alone")
 
 
 def d_boom(*a, **k):
@@ -1316,6 +1370,22 @@ res = d_run(d_cfg(live_controls=False))
 check(len(res) == 1 and res[0][0] == "warn" and "live_controls" in res[0][1], "doctor: live_controls false -> warn")
 check(d_levels(A.doctor(d_cfg(files=D_FILES, live_controls=False), access=lambda p, m: False, isfile=lambda p: True,
                         platform="linux"))[-1] == "warn", "doctor: runs with default run / platform args without raising")
+# maps_root / maps_folder
+D_MAPS = dict(D_FILES, maps_root="/ud/Maps", maps_folder="SGRPG")
+res = d_run(d_cfg(files=D_MAPS))
+check(d_levels(res) == ["ok"] * 4, "doctor: maps_root and maps_folder present -> quiet")
+res = d_run(d_cfg(files=D_MAPS), isdir=lambda p: p != "/ud/Maps")
+check(len(res) == 5 and res[4][0] == "warn" and "maps_root /ud/Maps" in res[4][1] and "subfolder" in res[4][1],
+      "doctor: maps_root missing -> warn with the convention")
+res = d_run(d_cfg(files=D_MAPS), access=lambda p, m: not (p == "/ud/Maps" and m == os.R_OK))
+check(len(res) == 5 and res[4][0] == "warn" and "not readable" in res[4][1], "doctor: maps_root unreadable -> warn")
+res = d_run(d_cfg(files=D_MAPS), isdir=lambda p: p == "/ud/Maps")
+check(len(res) == 5 and res[4][0] == "warn" and "'SGRPG'" in res[4][1] and "subfolder" in res[4][1],
+      "doctor: maps_folder missing under maps_root -> warn with the convention")
+res = d_run(d_cfg(files=dict(D_FILES, maps_root="/ud/Maps", maps_folder="")), isdir=lambda p: p == "/ud/Maps")
+check(d_levels(res) == ["ok"] * 4, "doctor: no maps_folder -> only maps_root is checked")
+check(d_run(d_cfg(files={}, service={"unit": "", "sudo": True}), isdir=lambda p: False) == [],
+      "doctor: no files block -> maps are not checked")
 check(A.doctor_summary([("ok", "a"), ("warn", "b"), ("fix", "c"), ("fix", "d")]) == "doctor: 1 ok, 1 warning(s), 2 to fix",
       "doctor: summary line")
 logged = []

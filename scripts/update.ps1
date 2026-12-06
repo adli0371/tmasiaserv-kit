@@ -99,8 +99,9 @@ try {
   if (Test-Path (Join-Path $Src "scripts\setup.sh")) {
     Install-Atomic (Join-Path $Src "scripts\setup.sh") (Join-Path $KitDir "scripts\setup.sh")
   }
-  if (Test-Path (Join-Path $Src "templates	masiaserv@.service")) {
-    Install-Atomic (Join-Path $Src "templates	masiaserv@.service") (Join-Path $KitDir "templates	masiaserv@.service")
+  $UnitTpl = Join-Path "templates" "tmasiaserv@.service"
+  if (Test-Path (Join-Path $Src $UnitTpl)) {
+    Install-Atomic (Join-Path $Src $UnitTpl) (Join-Path $KitDir $UnitTpl)
   }
   if (Test-Path (Join-Path $Src "modes")) {
     New-Item -ItemType Directory -Force -Path (Join-Path $KitDir "modes") | Out-Null
