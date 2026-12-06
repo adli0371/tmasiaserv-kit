@@ -1227,6 +1227,109 @@ check(ok_am and "SGRPG.txt" in msg_am, "direct apply_mode target=files works wit
 import shutil as _shutil
 _shutil.rmtree(froot, ignore_errors=True)
 
+
+# ---- doctor (setup self-check, pure with faked OS probes)
+print("doctor")
+D_FILES = {"match_settings": "/ud/Maps/MatchSettings/mine.txt", "dedicated_cfg": "/ud/Config/mine_cfg.txt",
+           "guestlist": "/ud/Config/guestlist_mine.txt", "match_key": "/data/match_key.txt",
+           "modes_spec": "/kit/agent/modes_spec.json"}
+
+
+class _R:
+    def __init__(self, code):
+        self.returncode = code
+
+
+def d_cfg(**kw):
+    c = {"files": {}, "service": {"unit": "", "sudo": True}, "site": {"url": "", "key": ""}, "upload": {"url": ""},
+         "chat_commands": False, "chat_admins": [], "live_controls": True, "power": {}, "config_path": "/kit/agent/mine.json"}
+    c.update(kw)
+    return c
+
+
+def d_run(items, **kw):
+    kw.setdefault("access", lambda p, m: True)
+    kw.setdefault("isfile", lambda p: True)
+    kw.setdefault("run", lambda *a, **k: _R(0))
+    kw.setdefault("platform", "linux")
+    return A.doctor(items, **kw)
+
+
+def d_levels(res):
+    return [lv for lv, _ in res]
+
+
+check(d_run(d_cfg()) == [], "doctor: a plain config has nothing to report")
+res = d_run(d_cfg(files=D_FILES))
+check(d_levels(res) == ["ok"] * 4 and "fix" not in d_levels(res), "doctor: all files present and writable -> ok")
+res = d_run(d_cfg(files=D_FILES), access=lambda p, m: p != "/ud/Maps/MatchSettings/mine.txt")
+check(d_levels(res).count("fix") == 1 and "/ud/Maps/MatchSettings/mine.txt" in res[0][1]
+      and "sudo bash scripts/setup.sh mine" in res[0][1] and "file" in res[0][1],
+      "doctor: unwritable file -> fix naming path and setup.sh <config stem>")
+res = d_run(d_cfg(files=D_FILES), access=lambda p, m: p != "/ud/Config")
+check([t for lv, t in res if lv == "fix" and "folder" in t and "dedicated_cfg" in t], "doctor: unwritable folder -> fix (atomic writes)")
+res = d_run(d_cfg(files=D_FILES), access=lambda p, m: False, platform="win32")
+check(all("setup.sh" not in t and "needs write access" in t for lv, t in res if lv == "fix") and d_levels(res).count("fix") == 4,
+      "doctor: non-Linux fix text has no setup.sh")
+res = d_run(d_cfg(files=D_FILES), isfile=lambda p: p != "/ud/Maps/MatchSettings/mine.txt")
+check(res[0][0] == "fix" and "does not exist" in res[0][1], "doctor: missing match_settings -> fix")
+res = d_run(d_cfg(files=D_FILES), isfile=lambda p: p in (D_FILES["match_settings"], D_FILES["dedicated_cfg"], D_FILES["modes_spec"]))
+check(d_levels(res) == ["ok", "ok", "ok", "ok"] and "will be created" in res[2][1] and "will be created" in res[3][1],
+      "doctor: missing guestlist / match_key are fine when their folder is writable")
+res = d_run(d_cfg(files=D_FILES), isfile=lambda p: p in (D_FILES["match_settings"], D_FILES["dedicated_cfg"], D_FILES["modes_spec"]),
+            access=lambda p, m: p not in ("/data", "/ud/Config"))
+check(d_levels(res).count("fix") >= 2 and any("/data" in t for lv, t in res if lv == "fix"),
+      "doctor: missing optional file in an unwritable folder -> fix naming the folder")
+res = d_run(d_cfg(files=D_FILES), isfile=lambda p: p != D_FILES["modes_spec"])
+check(res[-1][0] == "fix" and "modes_spec.json is missing" in res[-1][1], "doctor: missing modes_spec.json -> fix")
+
+svc = {"unit": "trackmania-comp@mine", "sudo": True}
+calls = []
+res = d_run(d_cfg(service=svc), run=lambda argv, **k: (calls.append((argv, k)), _R(0))[1])
+check(res == [("ok", "service: sudo may restart trackmania-comp@mine without a password")]
+      and calls[0][0] == ["sudo", "-n", "-l", "/usr/bin/systemctl", "restart", "trackmania-comp@mine"]
+      and calls[0][1]["timeout"] == 5, "doctor: sudo probe uses sudo -n -l with a 5 s timeout")
+res = d_run(d_cfg(service=svc), run=lambda *a, **k: _R(1))
+check(res[0][0] == "fix" and "NoNewPrivileges=true" in res[0][1] and "scripts/setup.sh mine" in res[0][1],
+      "doctor: sudo refused -> fix")
+
+
+def d_boom(*a, **k):
+    raise subprocess.TimeoutExpired("sudo", 5)
+
+
+check(d_run(d_cfg(service=svc), run=d_boom)[0][0] == "fix", "doctor: sudo probe timeout never raises, reports fix")
+check(d_run(d_cfg(service=svc), isfile=lambda p: p != "/usr/bin/systemctl")[0][0] == "warn", "doctor: no /usr/bin/systemctl -> warn")
+calls.clear()
+check(d_run(d_cfg(service={"unit": "u", "sudo": False}), run=lambda *a, **k: calls.append(1))[0][0] == "ok" and not calls,
+      "doctor: sudo false skips the probe")
+check(d_run(d_cfg(service={"unit": "bad unit!", "sudo": True}))[0][0] == "fix", "doctor: invalid unit name -> fix")
+check(d_run(d_cfg(service=svc), platform="win32")[0][0] == "warn", "doctor: service block on Windows -> warn")
+check(d_run(d_cfg(chat_commands=True))[0][0] == "warn" and "chat_admins" in d_run(d_cfg(chat_commands=True))[0][1],
+      "doctor: chat_commands without chat_admins -> warn")
+check(d_run(d_cfg(chat_commands=True, chat_admins=["me"])) == [], "doctor: chat_admins set -> quiet")
+res = d_run(d_cfg(upload={"url": "https://rc.example/rounds"}, site={"url": "https://s.example", "key": "tmasiaserv_secretkey"}))
+check(len(res) == 1 and res[0][0] == "warn" and "twice" in res[0][1] and "secretkey" not in res[0][1] and "rc.example" not in res[0][1],
+      "doctor: upload + site -> warn without printing url or key")
+check(d_run(d_cfg(upload={"url": "https://rc.example/rounds"})) == [], "doctor: upload without site -> quiet")
+res = d_run(d_cfg(live_controls=False))
+check(len(res) == 1 and res[0][0] == "warn" and "live_controls" in res[0][1], "doctor: live_controls false -> warn")
+check(d_levels(A.doctor(d_cfg(files=D_FILES, live_controls=False), access=lambda p, m: False, isfile=lambda p: True,
+                        platform="linux"))[-1] == "warn", "doctor: runs with default run / platform args without raising")
+check(A.doctor_summary([("ok", "a"), ("warn", "b"), ("fix", "c"), ("fix", "d")]) == "doctor: 1 ok, 1 warning(s), 2 to fix",
+      "doctor: summary line")
+logged = []
+_old_log = A.log
+A.log = logged.append
+try:
+    _old_doctor = A.doctor
+    A.doctor = lambda c: [("ok", "fine"), ("warn", "meh"), ("fix", "broken thing")]
+    A.startup_doctor({})
+    A.doctor = _old_doctor
+finally:
+    A.log = _old_log
+check(logged == ["WARNING: broken thing"], "doctor: startup logs only fix-level lines as WARNING")
+
 httpd.shutdown()
 L.release_lock(lock)
 print("all %d checks passed" % ok)

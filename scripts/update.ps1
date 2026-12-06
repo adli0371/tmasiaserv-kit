@@ -95,6 +95,13 @@ try {
   if (Test-Path (Join-Path $Src "agent\agent.example.json")) {
     Install-Atomic (Join-Path $Src "agent\agent.example.json") (Join-Path $KitDir "agent\agent.example.json")
   }
+  # setup.sh / unit template are Linux files, installed so a Windows-managed copy stays complete.
+  if (Test-Path (Join-Path $Src "scripts\setup.sh")) {
+    Install-Atomic (Join-Path $Src "scripts\setup.sh") (Join-Path $KitDir "scripts\setup.sh")
+  }
+  if (Test-Path (Join-Path $Src "templates	masiaserv@.service")) {
+    Install-Atomic (Join-Path $Src "templates	masiaserv@.service") (Join-Path $KitDir "templates	masiaserv@.service")
+  }
   if (Test-Path (Join-Path $Src "modes")) {
     New-Item -ItemType Directory -Force -Path (Join-Path $KitDir "modes") | Out-Null
     Get-ChildItem -LiteralPath (Join-Path $Src "modes") -File | ForEach-Object {

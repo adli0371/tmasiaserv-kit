@@ -91,6 +91,10 @@ install_atomic "$SRC/agent/tmasiaserv_chat.py" "$KIT_DIR/agent/tmasiaserv_chat.p
 [ -f "$SRC/agent/tmasiaserv_files.py" ] && install_atomic "$SRC/agent/tmasiaserv_files.py" "$KIT_DIR/agent/tmasiaserv_files.py"
 [ -f "$SRC/agent/modes_spec.json" ] && install_atomic "$SRC/agent/modes_spec.json" "$KIT_DIR/agent/modes_spec.json"
 [ -f "$SRC/agent/agent.example.json" ] && install_atomic "$SRC/agent/agent.example.json" "$KIT_DIR/agent/agent.example.json"
+# setup.sh and the unit template (v5.5). update.sh / update.ps1 are NOT replaced by themselves: they are tiny, and a
+# running script that swaps its own file is the one thing an updater should not do. Re-download the kit to get a new updater.
+[ -f "$SRC/scripts/setup.sh" ] && install_atomic "$SRC/scripts/setup.sh" "$KIT_DIR/scripts/setup.sh"
+[ -f "$SRC/templates/tmasiaserv@.service" ] && install_atomic "$SRC/templates/tmasiaserv@.service" "$KIT_DIR/templates/tmasiaserv@.service"
 if [ -d "$SRC/modes" ]; then
   mkdir -p "$KIT_DIR/modes"
   for f in "$SRC/modes/"*; do
@@ -99,4 +103,5 @@ if [ -d "$SRC/modes" ]; then
 fi
 
 echo "Updated tmasiaserv-kit in $KIT_DIR (agent.json and data folders were NOT modified)."
-echo "Restart your agent service now, e.g.: sudo systemctl restart tmasiaserv@myserver"
+echo "Apply it with: sudo bash scripts/setup.sh <name>   (re-checks permissions, the unit and sudoers, then restarts the agent)"
+echo "or just restart: sudo systemctl restart tmasiaserv@<name>"

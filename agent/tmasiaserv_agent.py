@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""TMAsiaServ agent v5.4 (tmasiaserv-kit): connects a Trackmania 2020 Dedicated Server to TMAsia Server Controller.
+"""TMAsiaServ agent v5.5 (tmasiaserv-kit): connects a Trackmania 2020 Dedicated Server to TMAsia Server Controller.
 
     python tmasiaserv_agent.py agent.json            run (reconnects forever)
     python tmasiaserv_agent.py agent.json --check    connect to the game server, POST one status to the site, print the result
@@ -15,6 +15,9 @@ this file imports it and adds:
     `sudo -n /usr/bin/systemctl`, no local panel needed.
   - Optional direct files mode (`files: {userdata, match_settings, dedicated_cfg, ...}`, v5.4): read_setup /
     preview_setup / apply_setup / apply_mode on the server's own files via tmasiaserv_files.py, no panel needed.
+
+v5.5: `--check` also runs the doctor (files writable, sudo rule for the service unit, chat_admins, double upload path);
+its fix-level lines are logged as WARNING at startup. On Linux, `sudo bash scripts/setup.sh <name>` sets everything up.
 
 Python 3.8+, standard library only. Passwords and keys are never printed or sent to the site.
 """
@@ -45,7 +48,7 @@ _LINK_CODE_RE = re.compile(r"\$[lLhHpP](?:\[[^\]]*\])?")
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 AGENT_VERSION = "1"            # protocol version header the site expects
-AGENT_ID = "tmasiaserv/5.4"
+AGENT_ID = "tmasiaserv/5.5"
 EVENTS_INTERVAL = 2.5            # chat / record batches (the site allows 30 events requests a minute)
 STATUS_HEARTBEAT = 60
 STATUS_SECONDS = 5
@@ -105,6 +108,7 @@ def strip(nick):
 
 def load_agent_config(path):
     cfg = L.load_config(path)
+    cfg["config_path"] = os.path.abspath(path)
     with open(path, encoding="utf-8") as f:
         raw = json.load(f)
     site = dict({"url": "", "key": ""}, **(raw.get("site") or {}))
@@ -1667,6 +1671,99 @@ def run(cfg, store):
 
 # ---------------------------------------------------------------- main
 
+def doctor(cfg, access=os.access, isfile=os.path.isfile, run=subprocess.run, platform=sys.platform):
+    """Setup self-check. Returns [(level, text)], level = "ok" / "warn" / "fix".
+    "fix" = something the config asks for cannot work yet; "warn" = worth a look. Never raises, prints nothing,
+    never includes a password, key or URL. Pure: the OS probes are injected so tests can fake them."""
+    out = []
+    linux = str(platform).startswith("linux")
+    name = os.path.splitext(os.path.basename(str(cfg.get("config_path") or "agent.json")))[0] or "agent"
+
+    def hint():
+        if linux:
+            return "run: sudo bash scripts/setup.sh %s" % name
+        return "the agent's user needs write access"
+
+    f = cfg.get("files") or {}
+    if f.get("match_settings") or f.get("dedicated_cfg"):
+        for key, optional in (("match_settings", False), ("dedicated_cfg", False), ("guestlist", True), ("match_key", True)):
+            path = f.get(key)
+            if not path:
+                continue
+            folder = os.path.dirname(path) or "."
+            if isfile(path):
+                bad = []
+                if not access(path, os.W_OK):
+                    bad.append("file")
+                if not access(folder, os.W_OK):
+                    bad.append("folder (atomic writes need it)")
+                if bad:
+                    out.append(("fix", "files.%s %s: not writable (%s); %s" % (key, path, " and ".join(bad), hint())))
+                else:
+                    out.append(("ok", "files.%s writable" % key))
+            elif not optional:
+                out.append(("fix", "files.%s %s does not exist; check the path in the files block" % (key, path)))
+            elif access(folder, os.W_OK):
+                out.append(("ok", "files.%s will be created in %s (writable)" % (key, folder)))
+            else:
+                out.append(("fix", "files.%s %s: the folder is not writable; %s" % (key, folder, hint())))
+        spec = f.get("modes_spec") or ""
+        if not spec or not isfile(spec):
+            out.append(("fix", "modes_spec.json is missing (%s): files mode is off; run the updater or copy it next to the agent"
+                        % (spec or "no path")))
+    svc = cfg.get("service") or {}
+    unit = str(svc.get("unit") or "").strip()
+    if unit:
+        if not service_ready(svc):
+            out.append(("fix", "service.unit %r is not a valid systemd unit name" % unit))
+        elif not svc.get("sudo", True):
+            out.append(("ok", "service: %s (sudo off, the agent's user must run systemctl itself)" % unit))
+        elif not linux:
+            out.append(("warn", "service block only works on Linux with systemd"))
+        elif not isfile("/usr/bin/systemctl"):
+            out.append(("warn", "/usr/bin/systemctl does not exist: the service block cannot work here"))
+        else:
+            try:
+                r = run(["sudo", "-n", "-l", "/usr/bin/systemctl", "restart", unit],
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5)
+                code = getattr(r, "returncode", 1)
+            except Exception:
+                code = 1
+            if code == 0:
+                out.append(("ok", "service: sudo may restart %s without a password" % unit))
+            else:
+                out.append(("fix", "sudo can't run systemctl restart %s without a password (sudoers rule missing, or "
+                            "NoNewPrivileges=true in the agent's unit); run: sudo bash scripts/setup.sh %s" % (unit, name)))
+    if cfg.get("chat_commands") and not cfg.get("chat_admins"):
+        out.append(("warn", "nobody can use admin commands: add your login to chat_admins"))
+    up = cfg.get("upload") or {}
+    if up.get("url") and site_ready(cfg.get("site") or {"url": "", "key": ""}):
+        out.append(("warn", "upload block set: rounds already reach Race Control through TMAsia Server Controller when the "
+                    "server has a Race Control link there; keep only one path or rounds are sent twice"))
+    if not cfg.get("live_controls") and not power_ready(cfg.get("power")):
+        out.append(("warn", "match controls are off (live_controls is false): the site cannot pause, skip or start matches"))
+    return out
+
+
+def doctor_summary(items):
+    n = {"ok": 0, "warn": 0, "fix": 0}
+    for level, _ in items:
+        n[level] = n.get(level, 0) + 1
+    return "doctor: %d ok, %d warning(s), %d to fix" % (n["ok"], n["warn"], n["fix"])
+
+
+def startup_doctor(cfg):
+    """One doctor run at agent start; fix-level lines go to the log (journalctl) as WARNING."""
+    try:
+        items = doctor(cfg)
+    except Exception as e:
+        log("WARNING: doctor failed (%s)" % type(e).__name__)
+        return
+    for level, text in items:
+        if level == "fix":
+            log("WARNING: " + text)
+
+
 def check(cfg):
     if not site_ready(cfg["site"]):
         print("check failed: set site.url (https://...) and site.key in the config", file=sys.stderr)
@@ -1677,6 +1774,10 @@ def check(cfg):
     print("setup commands (filesMode):", "on" if caps["filesMode"] else "off")
     print("match controls (live):", "on" if caps["live"] else "off")
     print("in-game chat commands:", "on" if caps["chatCommands"] else "off")
+    items = doctor(cfg)
+    for level, text in items:
+        print("  [%s] %s" % (level.upper() if level == "fix" else level, text))
+    print(doctor_summary(items))
     gbx = None
     try:
         gbx = L.GbxRemote(cfg["server"]["host"], cfg["server"]["port"])
@@ -1725,6 +1826,7 @@ def main(argv):
         print("WARNING: direct service start / stop / restart disabled: invalid service.unit %r" % svc["unit"], file=sys.stderr)
     if "--check" in argv:
         return check(cfg)
+    startup_doctor(cfg)
     lock = L.take_lock(cfg["out_dir"])
     if not lock:
         return 1

@@ -26,6 +26,9 @@ jobs:
           python3 -I test_listener.py
           python3 -I test_agent.py
 
+      - name: Check setup.sh syntax
+        run: bash -n scripts/setup.sh
+
       - name: Package release zip and SHA256SUMS.txt
         run: |
           mkdir -p dist/tmasiaserv-kit

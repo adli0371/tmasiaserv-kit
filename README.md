@@ -19,6 +19,7 @@ Standalone Python agent, round listener, and updater kit for connecting any **Tr
 | `agent/tmasiaserv_files.py` + `agent/modes_spec.json` | Optional direct match setup on the server's own files (`files` block) |
 | `agent/agent.example.json` | Sample config template (download a pre-filled one from the site) |
 | `modes/` | Optional competition `.Script.txt` game modes (see `modes/README.md`) |
+| `scripts/setup.sh` | Linux one-command setup: user, systemd unit + drop-in, file permissions, sudoers rule, restart, self-check (`sudo bash scripts/setup.sh <name>`) |
 | `scripts/update.sh` / `scripts/update.ps1` | Verified 1-command updaters (never touch `agent.json` or data folders) |
 | `templates/tmasiaserv@.service` | Hardened Linux `systemd` unit template |
 | `templates/run-windows.bat` | Windows launcher (supports `--no-pause` for Task Scheduler) |
@@ -58,6 +59,8 @@ python3 agent/tmasiaserv_agent.py agent/agent.json --check
 
 You should see your server name, current map, `match controls (live): on`, and `site: HTTP 200 ok`.
 
+`--check` also runs a **doctor**: a list of `[ok]`, `[warn]` and `[FIX]` lines for your config (files the agent must write, the sudo rule for `service`, `chat_admins`, a double upload path) and a one-line summary. Warnings never change the exit code. The running agent logs each `[FIX]` line as `WARNING:` at start, so `journalctl -u tmasiaserv@agent` shows what is wrong inside systemd's sandbox.
+
 ### 4. Run It
 
 #### Windows
@@ -65,29 +68,43 @@ You should see your server name, current map, `match controls (live): on`, and `
 - **Background / auto-start on boot:** Create a Windows Task Scheduler task running `templates\run-windows.bat` with argument `--no-pause`.
 
 #### Linux (`systemd`)
-Create a dedicated non-root user, lock down `agent.json`, and enable the service:
+Extract the kit to `/opt/tmasiaserv-kit`, put your `agent.json` in `agent/`, then one command does the rest:
 
 ```bash
-sudo useradd --system --no-create-home --shell /usr/sbin/nologin tmasiaserv
-sudo chown -R tmasiaserv:tmasiaserv /opt/tmasiaserv-kit
-sudo chmod 600 /opt/tmasiaserv-kit/agent/agent.json
-sudo cp /opt/tmasiaserv-kit/templates/tmasiaserv@.service /etc/systemd/system/tmasiaserv@.service
-sudo systemctl daemon-reload
-sudo systemctl enable --now tmasiaserv@agent
+sudo bash scripts/setup.sh agent --dry-run   # preview: prints every change it would make, changes nothing
+sudo bash scripts/setup.sh agent             # shows the same plan, asks "Apply? [y/N]", then does it
 ```
+
+`agent` is the config name (`agent/agent.json`); use `server1` for `agent/server1.json` (service `tmasiaserv@server1`). It is safe to re-run after you edit `agent.json`. It creates the `tmasiaserv` user, installs the systemd unit, writes a drop-in with the folders the agent may write (`ReadWritePaths=`) and, if you use `service`, `NoNewPrivileges=false` plus a sudoers rule for that one unit, gives the agent user write access to the game files you listed in `files` (group write on exactly those files and folders; it never chowns game files), locks down `agent.json` (`chmod 600`), enables and restarts the service and runs `--check`. Options: `--yes` (no question), `--no-perms` (only report missing permissions, change nothing). It never touches firewall settings or your game server's own units.
 
 Check logs anytime with:
 ```bash
 sudo journalctl -u tmasiaserv@agent -f
 ```
 
-*(Running multiple Trackmania servers on one Linux box? Name configs `agent/server1.json`, `agent/server2.json` with separate `out_dir` paths, and enable `tmasiaserv@server1`, `tmasiaserv@server2`.)*
+*(Running multiple Trackmania servers on one Linux box? Name configs `agent/server1.json`, `agent/server2.json` with separate `out_dir` paths and run `setup.sh server1`, `setup.sh server2`.)*
+
+<details>
+<summary>Manual setup (what setup.sh does, step by step)</summary>
+
+```bash
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin tmasiaserv
+sudo chown -R tmasiaserv:tmasiaserv /opt/tmasiaserv-kit/agent
+sudo chmod 600 /opt/tmasiaserv-kit/agent/agent.json
+sudo cp /opt/tmasiaserv-kit/templates/tmasiaserv@.service /etc/systemd/system/tmasiaserv@.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now tmasiaserv@agent
+```
+
+If you use `service` or `files` you also need, for the agent's user (find it with `systemctl show tmasiaserv@agent -p User --value`): a drop-in from `sudo systemctl edit tmasiaserv@agent` with `ReadWritePaths=` for the folders it writes and `NoNewPrivileges=false` (only for `service`), write permission on the files, and the sudoers rule shown under `service` below.
+
+</details>
 
 ---
 
 ## In-game chat commands (optional)
 
-Let your admins run the match from the game chat. Add two lines to `agent/agent.json` (mind the commas) and restart the agent:
+Let your admins run the match from the game chat. Add two lines to `agent/agent.json` (mind the commas) and restart the agent. **Put your own login in `chat_admins`**: with an empty list nobody can use the admin commands (the doctor warns about it).
 
 ```json
 "chat_commands": true,
@@ -118,13 +135,13 @@ Two optional `agent.json` blocks let the site control a standalone server direct
 "service": { "unit": "trackmania-comp@mine", "sudo": true }
 ```
 
-The agent runs `sudo -n /usr/bin/systemctl <start|stop|restart> <unit>` for that one unit only (the unit name comes from your local file, never from the site). Allow exactly those three commands for the user the agent runs as, for example in `/etc/sudoers.d/tmasiaserv` (check with `visudo -c`):
+The agent runs `sudo -n /usr/bin/systemctl <start|stop|restart> <unit>` for that one unit only (the unit name comes from your local file, never from the site). It needs a sudoers rule for the user the agent runs as, and `NoNewPrivileges=false` in the agent's unit (sudo cannot work under `NoNewPrivileges=true`). **On Linux, `sudo bash scripts/setup.sh <name>` writes both** (it checks that the unit exists first and validates the sudoers file with `visudo`). The rule it writes, for reference:
 
 ```
-trackmania ALL=(root) NOPASSWD: /usr/bin/systemctl start trackmania-comp@mine, /usr/bin/systemctl stop trackmania-comp@mine, /usr/bin/systemctl restart trackmania-comp@mine
+tmasiaserv ALL=(root) NOPASSWD: /usr/bin/systemctl start trackmania-comp@mine, /usr/bin/systemctl stop trackmania-comp@mine, /usr/bin/systemctl restart trackmania-comp@mine
 ```
 
-`sudo` cannot work under `NoNewPrivileges=true`, so for this feature override that line in the agent's unit (`sudo systemctl edit tmasiaserv@<name>` and set `NoNewPrivileges=false`). Use `"sudo": false` if the agent already runs as a user that may call systemctl itself.
+Use `"sudo": false` if the agent already runs as a user that may call systemctl itself (then setup.sh writes no sudoers rule).
 
 ### `files` (v5.4): match setup on the server's files
 
@@ -132,12 +149,23 @@ trackmania ALL=(root) NOPASSWD: /usr/bin/systemctl start trackmania-comp@mine, /
 "files": {
   "userdata": "/opt/trackmania/UserData",
   "match_settings": "Maps/MatchSettings/mine.txt",
-  "dedicated_cfg": "/opt/trackmania/UserData/Config/dedicated_cfg.txt",
-  "maps_root": "Maps/Mine"
+  "dedicated_cfg": "Config/dedicated_cfg.txt",
+  "maps_root": "Maps",
+  "maps_folder": "Mine"
 }
 ```
 
-With this block the agent answers `read_setup`, `preview_setup`, `apply_setup` and `apply_mode` by reading and writing the MatchSettings file, guest list, match key and the join passwords / guest-list name in `dedicated_cfg.txt` itself (atomic writes, backups under `<out_dir>/setup-backups/`). Admin and master passwords are never read, sent or changed; map paths are checked to stay inside `maps_root`. It needs `tmasiaserv_files.py` and `modes_spec.json` next to the agent (the updaters install both) and the agent's user must be able to write those files (with the stock unit, add the folders to `ReadWritePaths=`). It is used when no local panel (`power` block) is configured, and combines with `service` to start / restart after saving.
+| Key | Meaning |
+| --- | --- |
+| `userdata` | The server's `UserData` folder. Relative paths below are resolved against it. |
+| `match_settings` | The MatchSettings file the server loads. Its name decides the default guest-list name. |
+| `dedicated_cfg` | The server's `dedicated_cfg.txt` (join passwords and the guest-list name are edited there). |
+| `guestlist` | Optional. Default `Config/guestlist_<match_settings name>.txt`. |
+| `maps_root` | Folder that map paths are relative to and must stay inside. Default `Maps` (what MatchSettings uses). |
+| `maps_folder` | Optional subfolder of `maps_root` listed as the available maps (e.g. `Mine` for `Maps/Mine/*.Map.Gbx`). |
+| `match_key_file` | Optional. Default `<out_dir>/match_key.txt` (or `upload.match_key_file`). |
+
+With this block the agent answers `read_setup`, `preview_setup`, `apply_setup` and `apply_mode` by reading and writing the MatchSettings file, guest list, match key and the join passwords / guest-list name in `dedicated_cfg.txt` itself (atomic writes, backups under `<out_dir>/setup-backups/`). Admin and master passwords are never read, sent or changed; map paths are checked to stay inside `maps_root`. It needs `tmasiaserv_files.py` and `modes_spec.json` next to the agent (the updaters install both) and the agent's user must be able to write those files **and their folders** (atomic writes create a temporary file next to the target). **`sudo bash scripts/setup.sh <name>` sets that up** (`ReadWritePaths=` in the unit plus group write on exactly those files and folders); `--check` tells you which file is still not writable. It is used when no local panel (`power` block) is configured, and combines with `service` to start / restart after saving.
 
 ---
 
@@ -148,7 +176,7 @@ When TMAsia Server Controller shows an **Update available** badge on your server
 - **Linux / macOS:**
   ```bash
   bash scripts/update.sh
-  sudo systemctl restart tmasiaserv@agent
+  sudo bash scripts/setup.sh agent   # re-checks permissions / unit / sudoers and restarts (or just: sudo systemctl restart tmasiaserv@agent)
   ```
 - **Windows (PowerShell):**
   ```powershell
@@ -156,7 +184,7 @@ When TMAsia Server Controller shows an **Update available** badge on your server
   ```
   Then restart your running `run-windows.bat` window or Task Scheduler task.
 
-Both updaters verify `SHA256SUMS.txt` before extracting (failing closed on mismatch or missing checksums), block archive path traversal, and **never modify `agent.json` or your `tmasiaserv-data/` folder**.
+The updaters also install `scripts/setup.sh` and the unit template, but never replace themselves (re-download the kit for a new updater). Both updaters verify `SHA256SUMS.txt` before extracting (failing closed on mismatch or missing checksums), block archive path traversal, and **never modify `agent.json` or your `tmasiaserv-data/` folder**.
 
 ---
 

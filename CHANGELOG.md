@@ -1,5 +1,12 @@
 # Changelog
 
+## v5.5.0 (unreleased)
+- **`--check` is now a doctor.** After the usual lines it prints `[ok]` / `[warn]` / `[FIX]` lines and a summary: the `files` block (files exist, are writable and so are their folders, `modes_spec.json` present), the `service` block (`sudo -n -l` probe that the agent may restart the unit without a password, `/usr/bin/systemctl` present), `chat_commands` with an empty `chat_admins`, an `upload` block next to `site` (rounds sent twice), and `live_controls` off. Warnings do not change the exit code. At start the agent logs each `[FIX]` line once as `WARNING:` so it shows in `journalctl` inside systemd's sandbox.
+- **New `scripts/setup.sh` (Linux): `sudo bash scripts/setup.sh [name] [--dry-run] [--yes] [--no-perms]`.** Creates the agent user, installs the unit, writes a drop-in (`ReadWritePaths=`, `NoNewPrivileges=false` for `service`), grants group write on exactly the files and folders in `files`, writes a visudo-checked sudoers rule for `service.unit`, locks `agent.json`, enables and restarts the service and runs `--check`. Prints the plan first, asks before applying, idempotent.
+- The updaters install `scripts/setup.sh` and `templates/tmasiaserv@.service` (they never replace themselves).
+- README: Linux quick start is `setup.sh`, manual steps are a collapsed section; the `files` example now matches the keys (`maps_root` + `maps_folder`) and every key is explained; recommend `chat_admins`.
+- The release workflow runs `bash -n scripts/setup.sh`.
+
 ## v5.4.1 (2026-12-06)
 - Sync with the reference agent: `S_TAStartTime` is now really cleared per match; chat `/points` accepts a negative winner place and `/start` picks the running mode's start-time setting (both were listed under v5.4.0 but missing from the code); the agent sends `LVY.Lobby.Start` / `LVY.Points.Set` (the `TMID.*` names are being retired from the modes).
 
