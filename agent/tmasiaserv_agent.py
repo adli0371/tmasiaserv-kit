@@ -61,7 +61,7 @@ POWER_CMDS = ("start", "stop", "restart")
 POLL_DEFAULT_MS, POLL_MIN_MS, POLL_MAX_MS = 15000, 1000, 60000
 POLL_FLOOR = 1.0                 # seconds: matches site 1 s live pollHint (site allows 80 command polls a minute)
 PER_MATCH_CLEAR = frozenset(("S_RestorePoints", "S_RestoreLimit", "S_LobbyStartTime",
-                             "S_DuoStartTime", "S_SoloStartTime", "S_RoundName"))
+                             "S_TAStartTime", "S_DuoStartTime", "S_SoloStartTime", "S_RoundName"))
 PANEL_TIMEOUT = 120
 RESULT_TRIES = 4
 RESULT_BACKOFF = 2.0
@@ -941,7 +941,7 @@ def run_xmlrpc_live_command(cfg, cmd, args):
             _rpc_call_batch(cfg, [("TriggerModeScriptEventArray", ("Trackmania.ForceEndRound", []))])
             return True, "end round"
         if cmd == "lobbystart":
-            _rpc_call_batch(cfg, [("TriggerModeScriptEventArray", ("TMID.Lobby.Start", []))])
+            _rpc_call_batch(cfg, [("TriggerModeScriptEventArray", ("LVY.Lobby.Start", []))])
             return True, "lobby start"
         if cmd == "nextmap":
             _rpc_call_batch(cfg, [("NextMap", ())])
@@ -981,7 +981,7 @@ def run_xmlrpc_live_command(cfg, cmd, args):
             pts = args.get("points")
             if isinstance(pts, bool) or not isinstance(pts, int) or not -9999 <= pts <= 9999:
                 return False, "invalid points value"
-            _rpc_call_batch(cfg, [("TriggerModeScriptEventArray", ("TMID.Points.Set", [login, str(pts)]))])
+            _rpc_call_batch(cfg, [("TriggerModeScriptEventArray", ("LVY.Points.Set", [login, str(pts)]))])
             return True, "set %s to %d" % (login, pts)
         if cmd == "setting":
             name = str(args.get("name") or "").strip()

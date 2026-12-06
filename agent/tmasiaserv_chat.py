@@ -239,15 +239,16 @@ class ChatCommands:
         return "kicked %s%s" % (self.name(login), " (%s)" % reason if reason else "")
 
     def c_points(self, who, args):
-        if len(args) < 2 or not re.fullmatch(r"[0-9]{1,4}", args[-1]):
-            self.tell(who, "e.g. /points name 80  (0 or more)")
+        if len(args) < 2 or not re.fullmatch(r"-?[0-9]{1,4}", args[-1]):
+            self.tell(who, "e.g. /points name 80  (negative = winner place)")
             return None
         login, why = self.find(" ".join(args[:-1]))
         if login is None:
             self.tell(who, why)
             return None
-        return self.simple("points", {"login": login, "points": int(args[-1])},
-                           "set %s to %s points" % (self.name(login), args[-1]))
+        pts = int(args[-1])
+        done = ("set %s to winner #%d" % (self.name(login), -pts)) if pts < 0 else ("set %s to %d points" % (self.name(login), pts))
+        return self.simple("points", {"login": login, "points": pts}, done)
 
     def c_endwu(self, who, args):
         why = self.guard()
@@ -262,7 +263,17 @@ class ChatCommands:
             self.tell(who, "e.g. /start 21:05  (UTC+8)  or  /start off")
             return None
         value = "" if args[0].lower() == "off" else "%02d:%s" % (int(args[0].split(":")[0]), args[0].split(":")[1])
-        ok, msg = self.live("setting", {"name": "S_LobbyStartTime", "value": value})
+        setting = "S_LobbyStartTime"
+        try:
+            have = self.rpc([("GetModeScriptSettings", ())])[0]
+            if isinstance(have, dict):
+                for cand in ("S_LobbyStartTime", "S_TAStartTime", "S_DuoStartTime", "S_SoloStartTime"):
+                    if cand in have:
+                        setting = cand
+                        break
+        except xmlrpclib.Fault:
+            pass
+        ok, msg = self.live("setting", {"name": setting, "value": value})
         if not ok:
             raise Refused(msg)
         self.tell(who, "applies while the lobby is open (not once the start countdown has begun)")
